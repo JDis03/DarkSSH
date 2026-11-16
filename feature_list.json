@@ -611,6 +611,16 @@
       ],
       "status": "done",
       "evidence": "TerminalService adquiere PARTIAL_WAKE_LOCK y WifiLock mientras hay bridges activos y los libera cuando quedan 0 o en onDestroy(). ConnectivityMonitor inicializa defaultNetwork con activeNetwork, espera IPs reales antes de disparar onConnectivityRestored y notifica cambios de red por defecto. TerminalBridge protege onNetworkRestored contra emptySet(), resuelve race onAvailable->onLost con misma IP y mapea UNKNOWN a NETWORK_LOST durante grace period. Relay reporta REMOTE_EOF/IO_ERROR/NETWORK_LOST; SSH keepalive baja a 20s tolerando 3 fallos e ignorando errores durante grace period; CbsshTerminalTransport usa keepAliveIntervalMs=20s y reporta NETWORK_LOST en grace period. ConsoleScreen muestra banner de networkStatusMessage y observa terminalService en DisposableEffect. SftpViewModel invoca tryReconnectIfNeeded() antes de mkdir/delete/rename. Verificado: ./init.sh BUILD SUCCESSFUL (163 unit tests pasando, 5 nuevos en ConnectivityMonitorTest y TerminalBridgeNetworkTest), assembleDebug (-PuseCbsshTerminal=true) instalado en Xiaomi 25069PTEBG vía adb install -r, y assembleRelease con R8 BUILD SUCCESSFUL."
+    },
+    {
+      "id": "bug-025",
+      "name": "SFTP Cancellation Safety: NonCancellable Handle Closing, Shared Client Protection, and Clean Notification/Job Teardown",
+      "description": "Corregir el manejo de cancelación de transferencias SFTP (TODO 263): cerrar handles remotos bajo NonCancellable + timeout para evitar fugas y escrituras canceladas sobre la sesión compartida; evitar markDead() si cause es CancellationException; rethrow CancellationException en downloadViaMediaStore para cancelar notificaciones; limpiar transferJobs/notificaciones en uploadFileDirect; y acotar cancelación WorkManager solo a uploads.",
+      "dependencies": [
+        "quality-003"
+      ],
+      "status": "done",
+      "evidence": "TransferEngine.kt y CbsshTransfer.kt cierran handles remotos mediante closeHandleSafely() bajo withContext(NonCancellable) + withTimeoutOrNull(5_000L) evitando fugas de handles tras cancelación; TransferEngine verifica coroutineContext.ensureActive() y re-lanza CancellationException antes de tratar SftpResult.IoError como fallo. SftpClient2.kt protege copyDataSingleFile con NonCancellable al cerrar srcHandle/dstHandle y protege markDead(), ls() y uploadFile() para nunca marcar muerta la sesión compartida ante CancellationException. SftpViewModel.kt re-lanza CancellationException en downloadViaMediaStore tras borrar el URI pendiente para que startDownload cancele la notificación; uploadFileDirect cancela notifId, remueve transferJobs y marca CANCELLED bajo NonCancellable; cancelTransfer() solo cancela WorkManager cuando !activeTransfer.isDownload. Verificado: ./init.sh BUILD SUCCESSFUL (165 tests unitarios, 0 fallos, incluidos 2 nuevos tests de cancelación NonCancellable en TransferEngineDownloadTest y TransferEngineUploadTest), ./gradlew integrationTest --tests SftpClient2DockerIntegrationTest (10 tests Docker OpenSSH, incluido cancelación mid-download con sesión compartida intacta), y ./gradlew assembleDebug BUILD SUCCESSFUL."
     }
   ]
 }

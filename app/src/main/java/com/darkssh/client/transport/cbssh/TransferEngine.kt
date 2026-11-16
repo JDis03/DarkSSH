@@ -17,6 +17,7 @@ package com.darkssh.client.transport.cbssh
 import com.darkssh.client.transport.TransferProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.connectbot.sshlib.SftpClient
 import org.connectbot.sshlib.SftpFileHandle
 import org.connectbot.sshlib.SftpOpenFlag
@@ -394,7 +396,7 @@ class TransferEngine(
                 }
             } catch (e: Exception) {
                 Timber.e(e, "[DL] Cannot open local file ${localFile.absolutePath}")
-                runCatching { sftp.close(handle) }
+                closeHandleSafely(handle)
                 return TransferResult.Failed(e, resumeFrom, canResume = false)
             }
 
@@ -600,6 +602,8 @@ class TransferEngine(
                                 }
 
                                 is SftpResult.IoError -> {
+                                    coroutineContext.ensureActive()
+                                    if (result.cause is CancellationException) throw result.cause
                                     // Retry this chunk
                                     val retryResult = retryChunk(handle, request.offset, chunkSize)
                                     if (retryResult != null) {
@@ -721,7 +725,7 @@ class TransferEngine(
             Timber.e(e, "[DL] Failed at $bytesWritten bytes")
             return TransferResult.Failed(e, bytesWritten, canResume = true)
         } finally {
-            runCatching { sftp.close(handle) }
+            closeHandleSafely(handle)
         }
     }
 
@@ -881,6 +885,8 @@ class TransferEngine(
                                     is SftpResult.Success -> true
 
                                     is SftpResult.IoError -> {
+                                        coroutineContext.ensureActive()
+                                        if (result.cause is CancellationException) throw result.cause
                                         failureReason = describeFailure(result.cause)
                                         val retryFailure = retryWriteChunk(handle, request.offset, request.data)
                                         if (retryFailure == null) {
@@ -986,7 +992,21 @@ class TransferEngine(
             Timber.e(e, "[UL] Failed at $bytesWritten bytes")
             return TransferResult.Failed(e, bytesWritten, canResume = true)
         } finally {
-            runCatching { sftp.close(handle) }
+            closeHandleSafely(handle)
+        }
+    }
+
+    /**
+     * Closes a remote SFTP handle even when the transfer coroutine is already in
+     * cancelling state (without NonCancellable, sftp.close() immediately aborts at its
+     * first suspension point and leaks the open handle on the SSH server).
+     */
+    private suspend fun closeHandleSafely(handle: SftpFileHandle) {
+        withContext(NonCancellable) {
+            withTimeoutOrNull(5_000L) {
+                runCatching { sftp.close(handle) }
+                    .onFailure { e -> Timber.w(e, "Failed to close SFTP handle") }
+            }
         }
     }
 

@@ -913,6 +913,11 @@ class SftpViewModel
                                 return@withContext result
                             }
                         }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        if (existingUri == null) {
+                            runCatching { app.contentResolver.delete(uri, null, null) }
+                        }
+                        throw e
                     } catch (e: Exception) {
                         if (existingUri == null) {
                             app.contentResolver.delete(uri, null, null)
@@ -926,6 +931,8 @@ class SftpViewModel
                         }
                     app.contentResolver.update(uri, values, null, null)
                     Result.success(Unit)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Timber.e(e, "Failed to download via MediaStore: $remotePath")
                     Result.failure(e)
@@ -1225,12 +1232,25 @@ class SftpViewModel
                                 showUploadNotification(app, notifId, originalName, progress.transferred, progress.total)
                             } ?: Result.failure(Exception("SFTP not connected"))
                         } catch (e: kotlinx.coroutines.CancellationException) {
+                            Timber.d("Direct upload cancelled: $originalName")
+                            val notificationManager =
+                                app.getSystemService(
+                                    android.content.Context.NOTIFICATION_SERVICE,
+                                ) as android.app.NotificationManager
+                            notificationManager.cancel(notifId)
                             Result.failure(e)
                         }
 
-                    val cancelled = result.exceptionOrNull() is kotlinx.coroutines.CancellationException
-                    withContext(Dispatchers.Main) {
-                        if (!cancelled) {
+                    withContext(Dispatchers.Main + NonCancellable) {
+                        transferJobs.remove(id)
+                        val cancelled =
+                            result.exceptionOrNull() is kotlinx.coroutines.CancellationException ||
+                                _uiState.value.transfers.any { transfer ->
+                                    transfer.id == id && transfer.status == TransferStatus.CANCELLED
+                                }
+                        if (cancelled) {
+                            updateTransfer(id, TransferStatus.CANCELLED)
+                        } else {
                             result.fold(
                                 onSuccess = {
                                     updateTransfer(id, TransferStatus.COMPLETED)
@@ -1742,18 +1762,20 @@ class SftpViewModel
         fun getClipboardFileCount(): Int = SftpClipboard.getFileCount()
 
         fun cancelTransfer(id: Long) {
-            val activeTransfer = _uiState.value.transfers.any { it.id == id && it.status == TransferStatus.ACTIVE }
-            if (!activeTransfer) return
+            val activeTransfer = _uiState.value.transfers.firstOrNull { it.id == id && it.status == TransferStatus.ACTIVE }
+                ?: return
 
             // Cancela coroutine job (uploads directos / downloads)
             transferJobs[id]?.cancel()
-            // Cancela WorkManager job si existe para este host
-            val hostId = _uiState.value.host?.id
-            if (hostId != null) {
-                val workId = getActiveWorkId(hostId)
-                if (workId != null) {
-                    WorkManager.getInstance(getApplication()).cancelWorkById(workId)
-                    setActiveWorkId(hostId, null)
+            // Cancela WorkManager job solo si la transferencia cancelada es un upload
+            if (!activeTransfer.isDownload) {
+                val hostId = _uiState.value.host?.id
+                if (hostId != null) {
+                    val workId = getActiveWorkId(hostId)
+                    if (workId != null) {
+                        WorkManager.getInstance(getApplication()).cancelWorkById(workId)
+                        setActiveWorkId(hostId, null)
+                    }
                 }
             }
             updateTransfer(id, TransferStatus.CANCELLED)

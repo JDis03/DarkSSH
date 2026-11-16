@@ -9,8 +9,10 @@
 package com.darkssh.client.transport.cbssh
 
 import com.darkssh.client.transport.TransferProgress
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.connectbot.sshlib.SftpAttributes
 import org.connectbot.sshlib.SftpClient
@@ -293,5 +295,43 @@ class TransferEngineUploadTest {
         engine.uploadWithProgress(localFile, "remote.bin").collect { progresses.add(it) }
 
         assertTrue("flow must emit progress", progresses.isNotEmpty())
+    }
+
+    @Test
+    fun `cancelling upload closes remote handle under NonCancellable context`() = runTest {
+        var closeWasActive = false
+        whenever(sftp.open(any(), any(), any())).thenReturn(SftpResult.Success(handle))
+        whenever(sftp.close(handle)).thenReturn(SftpResult.Success(Unit))
+        localFile.writeBytes(ByteArray(2048) { 1 })
+
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val delegatingSftp = object : SftpClient by sftp {
+            override suspend fun write(
+                handle: SftpFileHandle,
+                offset: Long,
+                data: ByteArray,
+            ): SftpResult<Unit> {
+                started.complete(Unit)
+                kotlinx.coroutines.delay(5_000L)
+                return SftpResult.Success(Unit)
+            }
+
+            override suspend fun close(handle: SftpFileHandle): SftpResult<Unit> {
+                closeWasActive = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive == true
+                return sftp.close(handle)
+            }
+        }
+
+        val engine = TransferEngine(delegatingSftp, TransferConfig(chunkSize = 1024, initialPipelineDepth = 1))
+        val job = kotlinx.coroutines.CoroutineScope(coroutineContext).launch {
+            engine.upload(localFile, "remote.bin")
+        }
+        started.await()
+        job.cancel()
+        job.join()
+
+        assertTrue("Transfer job should be cancelled", job.isCancelled)
+        assertTrue("sftp.close(handle) must run under NonCancellable active Job", closeWasActive)
+        verify(sftp).close(handle)
     }
 }

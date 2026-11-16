@@ -19,8 +19,11 @@
 
 package com.darkssh.client.transport.cbssh
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.runBlocking
 import org.connectbot.sshlib.AuthResult
@@ -363,6 +366,64 @@ class SftpClient2DockerIntegrationTest {
             assertNotNull(authResult)
 
             runCatching { badClient.disconnect() }
+        }
+    }
+
+    @Test
+    fun `cancelling in-flight download leaves shared SFTP session healthy for subsequent operations`() {
+        runBlocking {
+            val sftp = (client.openSftp() as SftpResult.Success).value
+            val engine = TransferEngine(sftp, TransferConfig(chunkSize = 64 * 1024))
+            val remotePath = "itest-cancel-${System.nanoTime()}.bin"
+            val payload = ByteArray(8 * 1024 * 1024) { (it % 251).toByte() } // 8MB so download spans many chunks
+
+            val localSrc = java.io.File.createTempFile("itest-cancel-src", ".bin")
+            val localDst1 = java.io.File.createTempFile("itest-cancel-dst1", ".bin")
+            val localDst2 = java.io.File.createTempFile("itest-cancel-dst2", ".bin")
+            localSrc.deleteOnExit()
+            localDst1.deleteOnExit()
+            localDst2.deleteOnExit()
+            try {
+                localSrc.writeBytes(payload)
+                val up1 = engine.upload(localSrc, remotePath)
+                assertTrue("Initial upload must succeed: $up1", up1 is TransferResult.Success)
+
+                // Start download and cancel once progress begins flowing
+                val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val dlJob = launch(Dispatchers.IO) {
+                    engine.download(remotePath, localDst1) { progress ->
+                        if (progress.transferred > 0) {
+                            started.complete(Unit)
+                        }
+                    }
+                }
+                started.await()
+                dlJob.cancel()
+                dlJob.join()
+                assertTrue("Download job should be cancelled", dlJob.isCancelled)
+
+                // Shared SftpClient MUST still be open and usable for ls, upload, download, remove
+                assertTrue("SFTP client must stay open after cancelling a download", sftp.isOpen)
+                val listAfterCancel = sftp.listdir(".")
+                assertTrue("listdir after cancel must succeed: $listAfterCancel", listAfterCancel is SftpResult.Success)
+
+                val remoteAfter = "itest-after-cancel-${System.nanoTime()}.bin"
+                val smallData = ByteArray(128 * 1024) { 42 }
+                localSrc.writeBytes(smallData)
+                val up2 = engine.upload(localSrc, remoteAfter)
+                assertTrue("Subsequent upload on same session must succeed: $up2", up2 is TransferResult.Success)
+
+                val dl2 = engine.download(remoteAfter, localDst2)
+                assertTrue("Subsequent download on same session must succeed: $dl2", dl2 is TransferResult.Success)
+                assertTrue("Subsequent downloaded content must match", smallData.contentEquals(localDst2.readBytes()))
+
+                sftp.remove(remotePath)
+                sftp.remove(remoteAfter)
+            } finally {
+                localSrc.delete()
+                localDst1.delete()
+                localDst2.delete()
+            }
         }
     }
 }

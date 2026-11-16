@@ -16,6 +16,7 @@ package com.darkssh.client.transport.cbssh
 
 import com.darkssh.client.transport.TransferProgress
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -23,7 +24,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.connectbot.sshlib.SftpClient
+import org.connectbot.sshlib.SftpFileHandle
 import org.connectbot.sshlib.SftpResult
 import timber.log.Timber
 import java.io.File
@@ -98,7 +101,7 @@ class CbsshTransfer(
         }
 
         when (val result = sftp.open(remotePath, setOf(org.connectbot.sshlib.SftpOpenFlag.READ))) {
-            is SftpResult.Success -> runCatching { sftp.close(result.value) }
+            is SftpResult.Success -> closeHandleSafely(result.value)
             is SftpResult.ServerError -> {
                 Timber.e("[DL] preflight open FAILED ServerError ${result.statusCode}: ${result.message}")
                 return SftpResult.ServerError(result.statusCode, result.message)
@@ -310,7 +313,7 @@ class CbsshTransfer(
             Timber.e(e, "[DL] exception: $remotePath")
             return SftpResult.IoError(e)
         } finally {
-            sftp.close(handle)
+            closeHandleSafely(handle)
         }
     }
 
@@ -401,7 +404,7 @@ class CbsshTransfer(
                 Timber.e(e, "Upload failed: $remotePath")
                 return@withContext SftpResult.IoError(e)
             } finally {
-                sftp.close(handle)
+                closeHandleSafely(handle)
             }
         }
 
@@ -519,10 +522,19 @@ class CbsshTransfer(
                 Timber.e(e, "Server-side copy failed: $sourcePath -> $destPath")
                 return@withContext SftpResult.IoError(e)
             } finally {
-                sftp.close(sourceHandle)
-                sftp.close(destHandle)
+                closeHandleSafely(sourceHandle)
+                closeHandleSafely(destHandle)
             }
         }
+
+    private suspend fun closeHandleSafely(handle: SftpFileHandle) {
+        withContext(NonCancellable) {
+            withTimeoutOrNull(5_000L) {
+                runCatching { sftp.close(handle) }
+                    .onFailure { e -> Timber.w(e, "Failed to close SFTP handle") }
+            }
+        }
+    }
 
     companion object {
         /** Buffer size for sequential read/write operations (32KB) */

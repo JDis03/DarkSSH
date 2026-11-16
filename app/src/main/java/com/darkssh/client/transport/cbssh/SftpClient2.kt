@@ -25,6 +25,7 @@ import com.darkssh.client.transport.TransferProgress
 import com.darkssh.client.util.DebugLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -33,6 +34,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.connectbot.sshlib.AuthResult
 import org.connectbot.sshlib.ConnectResult
 import org.connectbot.sshlib.HostKeyVerifier
@@ -192,8 +194,10 @@ class SftpClient2(
     /**
      * Mark connection as dead after an unrecoverable IoError.
      * Sets isConnected to false so the ViewModel reconnects.
+     * Never marks the shared session dead on coroutine cancellation.
      */
     private fun markDead(cause: Throwable) {
+        if (cause is CancellationException) return
         Timber.w("cbssh SFTP connection died: ${cause.message} — marking disconnected")
         DebugLogger.w("SftpClient2", "❌ Conexión muerta: ${cause.message}")
         keepAliveJob?.cancel()
@@ -523,6 +527,7 @@ class SftpClient2(
                 }
 
                 is SftpResult.IoError -> {
+                    if (result.cause is CancellationException) throw result.cause
                     markDead(result.cause)
                     Result.failure(result.cause)
                 }
@@ -670,6 +675,7 @@ class SftpClient2(
         // SftpResult crudo del engine (no pasa por mapResult), así que markDead() no se
         // había llamado y la UI no se enteraba de que hay que reconectar.
         if (sftpResult is SftpResult.IoError) {
+            if (sftpResult.cause is CancellationException) throw sftpResult.cause
             markDead(sftpResult.cause)
             DebugLogger.e(
                 "SftpClient2",
@@ -1014,16 +1020,26 @@ class SftpClient2(
             when (val r = client.open(destPath, destFlags)) {
                 is SftpResult.Success -> r.value
                 else -> {
-                    client.close(srcHandle)
+                    withContext(NonCancellable) {
+                        withTimeoutOrNull(5_000L) { runCatching { client.close(srcHandle) } }
+                    }
                     return mapResult(r)
                 }
             }
 
         // length=0 means "copy through EOF of the source file" per the extension spec —
         // avoids an extra stat() round trip just to learn the source size.
-        val copyResult = client.copyData(srcHandle, 0L, 0L, dstHandle, 0L)
-        client.close(srcHandle)
-        client.close(dstHandle)
+        val copyResult =
+            try {
+                client.copyData(srcHandle, 0L, 0L, dstHandle, 0L)
+            } finally {
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(5_000L) {
+                        runCatching { client.close(srcHandle) }
+                        runCatching { client.close(dstHandle) }
+                    }
+                }
+            }
         return mapResult(copyResult)
     }
 
