@@ -1,3 +1,8 @@
+## 2026-12-02 19:56 — ClientSSH
+**Summary**: Paso 1 completado: actualizado cbssh de 0.5.1-SNAPSHOT (mavenLocal) a 0.6.10 oficial de Maven Central (con PR #273 y MFA nativo), eliminado workaround MFA de 0.5.1 (MethodRefreshAuthHandler) y eliminado DsaSshSigner dejando rechazo explícito para claves DSA asignadas; mantenidos los 4 tests Docker de MFA validando 0.6.10 real. SSH.kt/Trilead intacto y por defecto.
+**Verified**: ./init.sh BUILD SUCCESSFUL (167 unit tests, 0 fallos), ./gradlew integrationTest BUILD SUCCESSFUL (25/25 Docker OpenSSH: 15 terminal incl. 4 MFA nativos en 0.6.10 + 10 SFTP), ./gradlew -PuseCbsshTerminal=true assembleDebug, ./gradlew assembleDebug y ./gradlew assembleRelease (R8) BUILD SUCCESSFUL, :app:dependencies confirma org.connectbot.sshlib:sshlib:0.6.10 + protocol:0.6.10, git diff SSH.kt vacío.
+**Completed**: none
+---
 ## 2026-12-02 19:39 — ClientSSH
 **Summary**: Resuelto TODO 1040 en cbssh-terminal sin tocar SSH.kt (Trilead sigue por defecto): (1) soporte MFA publickey+password y publickey+keyboard-interactive en CbsshTerminalTransport y TerminalAuthHandler mediante refresco de métodos tras firma y diferimiento de contraseña en cbssh 0.5.1; (2) soporte explícito de claves DSA RFC 4253 §6.6 en JCA puro (DsaSshSigner); (3) 4 tests reales de MFA contra OpenSSH Docker y 7 unit tests nuevos; (4) cerrados 8 TODOs obsoletos ya validados (204, 220, 227, 283-286, 299). adb 127.0.0.1:15555 offline.
 **Verified**: ./init.sh BUILD SUCCESSFUL (172 unit tests, 0 fallos), ./gradlew integrationTest BUILD SUCCESSFUL (25/25 Docker OpenSSH: 15 terminal incl. 4 MFA + 10 SFTP), ./gradlew -PuseCbsshTerminal=true assembleDebug y ./gradlew assembleDebug (default Trilead) BUILD SUCCESSFUL, git diff SSH.kt vacío, feature_list.json JSON válido.
@@ -147,10 +152,4 @@
 ## 2026-09-03 03:27 — ClientSSH
 **Summary**: Corregido el padding de la consola SSH cuando Gboard se minimiza y deja una barra/mini teclado. ConsoleScreen mezclaba WindowInsets.ime para detectar visibilidad con WindowInsets.imeAnimationTarget para el layout; el target no representa necesariamente la altura visible del teclado compacto y causaba solapamiento o padding residual. Se reemplazaron ambos usos de imeAnimationTarget por WindowInsets.ime y se eliminó el import. Cambio limitado a ConsoleScreen.kt, sin tocar los cambios pendientes previos.
 **Verified**: ./gradlew compileDebugKotlin testDebugUnitTest BUILD SUCCESSFUL; ./init.sh BUILD SUCCESSFUL. Pendiente validación visual en dispositivo con Gboard minimizado.
-**Completed**: none
----
----
-## 2026-08-31 04:45 — ClientSSH
-**Summary**: Validación final exitosa en dispositivo: el upload real de EnemyAITutorial.zip, 1.475.138.004 bytes, cruzó el rekey del servidor en 1 GiB y terminó al 100%. Log: [UL] Complete: 1475138004B in 82439ms = 17474KB/s, retries=0, finalDepth=26; seguido de Upload OK (SFTP). Esto confirma definitivamente que el fallo era el jar 0.3.3-SNAPSHOT antiguo de cbssh sin OutboundPacketController; el jar reconstruido compatible (Kotlin 2.3.21, 0.3.3-SNAPSHOT) incluye el gate y resuelve el problema. No era sshj, WiFi ni VPN. quality-018 queda validado.
-**Verified**: Log del dispositivo confirma 100%, retries=0 y Upload OK después de cruzar 1 GiB; cbssh publishToMavenLocal y DarkSSH --refresh-dependencies compileDebugKotlin/testDebugUnitTest/init.sh también pasaron
 **Completed**: none

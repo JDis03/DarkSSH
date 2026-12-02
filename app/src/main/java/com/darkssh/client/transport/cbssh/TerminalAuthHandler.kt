@@ -14,6 +14,7 @@ import org.connectbot.sshlib.KeyboardInteractiveCallback
 import org.connectbot.sshlib.SshSigning
 import timber.log.Timber
 import java.security.KeyPair
+import java.security.interfaces.DSAPublicKey
 
 /** UI/credential adapter; cbssh owns method discovery, public-key probes and signing order. */
 internal class TerminalAuthHandler(
@@ -21,6 +22,11 @@ internal class TerminalAuthHandler(
     private val bridge: TerminalBridge,
     private val service: TerminalService,
 ) : AuthHandler {
+    companion object {
+        const val UNSUPPORTED_DSA_KEY_MESSAGE =
+            "DSA keys are deprecated and not supported by cbssh. Use Ed25519, ECDSA, or RSA instead."
+    }
+
     private var keys: List<Pair<AuthPublicKey, KeyPair>>? = null
     private var savedPasswordOffered = false
     private var candidatePassword: String? = null
@@ -30,11 +36,8 @@ internal class TerminalAuthHandler(
         private set
     var passwordRequests = 0
         private set
-    var signatureCount = 0
-        private set
     var lastAvailableMethods: Set<String> = emptySet()
         private set
-    private var signedInCurrentAttempt = false
 
     override suspend fun onAuthMethodsAvailable(methods: Set<String>) {
         lastAvailableMethods = methods
@@ -50,13 +53,16 @@ internal class TerminalAuthHandler(
                 service.loadedKeypairs.values.toList()
             }
             keys = pairs.mapNotNull { pair ->
-                try {
-                    val encoded = if (DsaSshSigner.isDsaKeyPair(pair)) {
-                        DsaSshSigner.encodePublicKey(pair)
-                    } else {
-                        SshSigning.encodePublicKey(pair)
+                if (pair.public is DSAPublicKey) {
+                    if (assignedId != null) {
+                        Timber.w("SSH: Assigned key is deprecated DSA — rejecting explicitly")
+                        throw IllegalArgumentException(UNSUPPORTED_DSA_KEY_MESSAGE)
                     }
-                    encoded to pair
+                    Timber.w("SSH: Skipping deprecated DSA key (not supported by cbssh)")
+                    return@mapNotNull null
+                }
+                try {
+                    SshSigning.encodePublicKey(pair) to pair
                 } catch (e: Exception) {
                     Timber.w(e, "SSH: Unable to encode authentication key (${pair.public.algorithm})")
                     null
@@ -87,15 +93,7 @@ internal class TerminalAuthHandler(
         return try {
             // cbssh may upgrade an ssh-rsa blob to rsa-sha2-512/256. Sign with
             // the negotiated algorithm supplied by the callback, never SHA-1 by default.
-            // Legacy DSA keys are signed locally via RFC 4253 DsaSshSigner.
-            val signature = if (key.algorithmName == DsaSshSigner.ALGORITHM && DsaSshSigner.isDsaKeyPair(pair)) {
-                DsaSshSigner.sign(pair, dataToSign)
-            } else {
-                SshSigning.signWithKeyPair(key.algorithmName, pair, dataToSign)
-            }
-            signedInCurrentAttempt = true
-            signatureCount++
-            signature
+            SshSigning.signWithKeyPair(key.algorithmName, pair, dataToSign)
         } catch (e: Exception) {
             Timber.w(e, "SSH: Unable to sign authentication request")
             null
@@ -126,13 +124,6 @@ internal class TerminalAuthHandler(
     }
 
     override suspend fun onPasswordNeeded(): String? {
-        if (signedInCurrentAttempt && "keyboard-interactive" !in lastAvailableMethods) {
-            // cbssh 0.5.1's signPublicKey() discards the server's updated allowedMethods
-            // on partial success (MFA). Do not spend a saved password or prompt the user
-            // against stale pre-signature methods; let the transport refresh methods first.
-            Timber.d("SSH: Deferring password auth until post-signature allowed methods are refreshed")
-            return null
-        }
         passwordRequests++
         Timber.d("SSH: Password authentication requested")
         // Reaching password after keyboard-interactive means that phase failed.
@@ -166,7 +157,6 @@ internal class TerminalAuthHandler(
     }
 
     fun onAttemptFinished(success: Boolean) {
-        signedInCurrentAttempt = false
         if (success) {
             candidatePassword?.let { CredentialStore.putPassword(host.id, it, remember = host.stayConnected) }
             candidatePassword = null

@@ -22,17 +22,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.connectbot.sshlib.AuthHandler
-import org.connectbot.sshlib.AuthPublicKey
 import org.connectbot.sshlib.AuthResult
 import org.connectbot.sshlib.ConnectResult
-import org.connectbot.sshlib.KeyboardInteractiveCallback
 import org.connectbot.sshlib.SshClient
 import org.connectbot.sshlib.SshClientConfig
 import org.connectbot.sshlib.SshSession
 import timber.log.Timber
-import java.io.ByteArrayOutputStream
-import java.io.DataOutputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -190,39 +185,12 @@ class CbsshTerminalTransport(
     private suspend fun authenticate(client: SshClient) {
         val handler = TerminalAuthHandler(host, bridge, service)
         val username = TextSanitizer.sanitize(host.username)
-        var methodRefreshCount = 0
         repeat(AUTH_TRIES) {
             val passwordRequests = handler.passwordRequests
-            val signaturesBefore = handler.signatureCount
             var result = withNetworkDeadline(handler.prompting) { client.authenticate(username, handler) }
             currentCoroutineContext().ensureActive()
             handler.onAttemptFinished(result is AuthResult.Success)
-
-            // cbssh 0.5.1's SshConnection.signPublicKey() discards the server's updated
-            // allowedMethods on partial success (MFA publickey+password or publickey+KBI),
-            // leaving allowedAuthentications stuck at the pre-signature set. When a key was
-            // signed and KBI did not already run in this pass, send a single unsigned publickey
-            // probe so SshConnection updates allowedAuthentications from the server's real
-            // USERAUTH_FAILURE response.
-            if (result is AuthResult.Failure &&
-                !handler.cancelled &&
-                handler.signatureCount > signaturesBefore &&
-                "publickey" in result.allowedMethods &&
-                "keyboard-interactive" !in handler.lastAvailableMethods
-            ) {
-                val probeKey = createMethodRefreshProbeKey(methodRefreshCount++)
-                val refresher = MethodRefreshAuthHandler(probeKey)
-                Timber.d("SSH: Refreshing remaining auth methods after publickey signature")
-                result = withNetworkDeadline(handler.prompting) { client.authenticate(username, refresher) }
-                currentCoroutineContext().ensureActive()
-                if (result is AuthResult.Failure &&
-                    result.allowedMethods.any { it == "password" || it == "keyboard-interactive" }
-                ) {
-                    return@repeat
-                }
-            }
-
-            // cbssh 0.5.1's strategy selects *only* KBI when both methods are
+            // cbssh's strategy selects *only* KBI when both methods are
             // advertised. Some sshd/PAM setups advertise KBI but reject it without
             // a challenge. Preserve our existing KBI -> password fallback instead
             // of retrying KBI until sshd's MaxAuthTries disconnects the client.
@@ -248,50 +216,6 @@ class CbsshTerminalTransport(
             }
         }
         throw IOException("Authentication failed")
-    }
-
-    /**
-     * Minimal handler that probes a single unsigned public key so cbssh 0.5.1 updates its cached
-     * allowedAuthentications after a publickey partial-success MFA step without signing or
-     * prompting for passwords.
-     */
-    private class MethodRefreshAuthHandler(
-        private val probeKey: AuthPublicKey,
-    ) : AuthHandler {
-        override suspend fun onPublicKeysNeeded(): List<AuthPublicKey> = listOf(probeKey)
-
-        override suspend fun onSignatureRequest(key: AuthPublicKey, dataToSign: ByteArray): ByteArray? = null
-
-        override suspend fun onKeyboardInteractivePrompt(
-            name: String,
-            instruction: String,
-            prompts: List<KeyboardInteractiveCallback.Prompt>,
-        ): List<String>? = null
-
-        override suspend fun onPasswordNeeded(): String? = null
-    }
-
-    private fun createMethodRefreshProbeKey(attempt: Int): AuthPublicKey {
-        // RFC 8032 §7.1 test-vector 1 public key (never authorized on a real server; never signed).
-        val rawKey = byteArrayOf(
-            0xd7.toByte(), 0x5a, 0x98.toByte(), 0x01, 0x82.toByte(), 0xb1.toByte(), 0x0a, 0xb7.toByte(),
-            0xd5.toByte(), 0x4b, 0xfe.toByte(), 0xd3.toByte(), 0xc9.toByte(), 0x64, 0x07, 0x3a,
-            0x0e, 0xe1.toByte(), 0x72, 0xf3.toByte(), 0xda.toByte(), 0xa6.toByte(), 0x23, 0x25,
-            0xaf.toByte(), 0x02, 0x1a, 0x68, 0xf7.toByte(), 0x07, 0x51, 0x1a,
-        )
-        if (attempt > 0) {
-            rawKey[0] = (rawKey[0].toInt() xor (attempt and 0xff)).toByte()
-        }
-        val algo = "ssh-ed25519".toByteArray(Charsets.US_ASCII)
-        val blob = ByteArrayOutputStream().apply {
-            DataOutputStream(this).use { out ->
-                out.writeInt(algo.size)
-                out.write(algo)
-                out.writeInt(rawKey.size)
-                out.write(rawKey)
-            }
-        }.toByteArray()
-        return AuthPublicKey("ssh-ed25519", blob)
     }
 
     override fun read(): Int {

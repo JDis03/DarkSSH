@@ -540,3 +540,9 @@
 **Summary**: Causa final encontrada: DarkSSH no estaba ejecutando el source actual de cbssh que yo inspeccionaba, sino un jar 0.3.3-SNAPSHOT antiguo de Maven Local sin OutboundPacketController. Ese gate (commit cbssh d23e6e6) bloquea SSH_MSG_CHANNEL_DATA durante el intercambio de claves; sin él, el SFTP pipelineado sigue enviando datos durante KEX y OpenSSH corta la conexión exactamente en el umbral de rekey. Esto explica por qué sshj no fallaba y por qué todos los repros contra el source actual (incluyendo OpenSSH 10.5p1 + 80ms netem) pasaban. Se creó build/0.3.3-kotlin-2.3-rekey-fix desde el source actual, manteniendo 0.3.3-SNAPSHOT y Kotlin 2.3.21 para no romper Hilt, y se publicó a Maven Local. El jar nuevo sí contiene SshConnection$OutboundPacketController.class; DarkSSH fue recompilado con --refresh-dependencies.
 **Verified**: cbssh publishToMavenLocal BUILD SUCCESSFUL; presencia de OutboundPacketController verificada dentro del jar; DarkSSH compileDebugKotlin + testDebugUnitTest + ./init.sh BUILD SUCCESSFUL
 **Completed**: quality-018 queda in-progress hasta validar el upload de 1.4 GB en dispositivo
+---
+---
+## 2026-08-31 04:45 — ClientSSH
+**Summary**: Validación final exitosa en dispositivo: el upload real de EnemyAITutorial.zip, 1.475.138.004 bytes, cruzó el rekey del servidor en 1 GiB y terminó al 100%. Log: [UL] Complete: 1475138004B in 82439ms = 17474KB/s, retries=0, finalDepth=26; seguido de Upload OK (SFTP). Esto confirma definitivamente que el fallo era el jar 0.3.3-SNAPSHOT antiguo de cbssh sin OutboundPacketController; el jar reconstruido compatible (Kotlin 2.3.21, 0.3.3-SNAPSHOT) incluye el gate y resuelve el problema. No era sshj, WiFi ni VPN. quality-018 queda validado.
+**Verified**: Log del dispositivo confirma 100%, retries=0 y Upload OK después de cruzar 1 GiB; cbssh publishToMavenLocal y DarkSSH --refresh-dependencies compileDebugKotlin/testDebugUnitTest/init.sh también pasaron
+**Completed**: none
