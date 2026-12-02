@@ -265,6 +265,63 @@ class TerminalAuthHandlerTest {
         }
     }
 
+    @Test
+    fun `DSA key is offered as ssh-dss and signed via RFC 4253 without Trilead`() = runBlocking {
+        val dsaPair = KeyPairGenerator.getInstance("DSA").apply { initialize(1024) }.generateKeyPair()
+        loadedKeypairs["legacy-dsa"] = dsaPair
+        val handler = handler()
+
+        val offered = handler.onPublicKeysNeeded().single()
+        assertEquals("ssh-dss", offered.algorithmName)
+        val data = "SSH DSA authentication session data".toByteArray(Charsets.UTF_8)
+
+        val signature = requireNotNull(handler.onSignatureRequest(offered, data))
+        assertEquals(1, handler.signatureCount)
+        val oracle = com.trilead.ssh2.signature.DSASHA1Verify.get()
+        val decodedPub = oracle.decodePublicKey(offered.publicKeyBlob)
+        assertTrue(oracle.verifySignature(data, signature, decodedPub))
+    }
+
+    @Test
+    fun `password prompt is deferred after publickey signature until attempt finishes when KBI absent`() = runBlocking {
+        val pair = rsaKeyPair()
+        loadedKeypairs["rsa"] = pair
+        CredentialStore.putPassword(host.id, "remembered", remember = true)
+        val handler = handler()
+
+        handler.onAuthMethodsAvailable(setOf("publickey", "password"))
+        val offered = handler.onPublicKeysNeeded().single()
+        requireNotNull(handler.onSignatureRequest(AuthPublicKey("rsa-sha2-256", offered.publicKeyBlob), byteArrayOf(1, 2, 3)))
+
+        // Still inside the same authenticate() pass: must defer without prompting or burning saved password
+        assertNull(handler.onPasswordNeeded())
+        assertEquals(0, handler.passwordRequests)
+        assertFalse(handler.cancelled)
+        assertEquals("remembered", CredentialStore.getPassword(host.id))
+        verify(bridge, never()).promptForPassword()
+
+        // Once the pass ends (after method refresh), the next attempt uses the remembered password normally
+        handler.onAttemptFinished(success = false)
+        handler.onAuthMethodsAvailable(setOf("password"))
+        assertEquals("remembered", handler.onPasswordNeeded())
+        assertEquals(1, handler.passwordRequests)
+    }
+
+    @Test
+    fun `password prompt is not deferred after publickey signature when KBI was in available methods`() = runBlocking {
+        val pair = rsaKeyPair()
+        loadedKeypairs["rsa"] = pair
+        whenever(bridge.promptForPassword()).thenReturn("typed-password")
+        val handler = handler()
+
+        handler.onAuthMethodsAvailable(setOf("publickey", "keyboard-interactive", "password"))
+        val offered = handler.onPublicKeysNeeded().single()
+        requireNotNull(handler.onSignatureRequest(AuthPublicKey("rsa-sha2-256", offered.publicKeyBlob), byteArrayOf(1, 2, 3)))
+
+        assertEquals("typed-password", handler.onPasswordNeeded())
+        assertEquals(1, handler.passwordRequests)
+    }
+
     private fun handler(target: Host = host) = TerminalAuthHandler(target, bridge, service)
 
     private suspend fun TerminalAuthHandler.answer(vararg prompts: Prompt): List<String>? =

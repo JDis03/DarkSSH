@@ -377,6 +377,106 @@ class SshTerminalDockerIntegrationTest {
         }
     }
 
+    @Test
+    fun `MFA publickey plus password authenticates and opens an interactive PTY shell`() {
+        reconfigureSshd("AuthenticationMethods publickey,password")
+        service.loadedKeypairs["authorized"] = authorizedKey
+
+        val ssh = connect()
+        runBlocking {
+            verify(bridge).promptForPassword()
+            verify(bridge, never()).promptForInput(any(), any())
+        }
+        val marker = marker("MFA_PW")
+        send(ssh, printMarker(marker))
+        readUntil(ssh, "$marker\r\n")
+    }
+
+    @Test
+    fun `MFA publickey plus password retries after an incorrect second-factor password`() {
+        reconfigureSshd("AuthenticationMethods publickey,password")
+        service.loadedKeypairs["authorized"] = authorizedKey
+        runBlocking {
+            whenever(bridge.promptForPassword()).thenReturn("wrong-password", PASSWORD)
+        }
+
+        val ssh = connect()
+        val marker = marker("MFA_PW_RETRY")
+        send(ssh, printMarker(marker))
+        readUntil(ssh, "$marker\r\n")
+    }
+
+    @Test
+    fun `MFA publickey plus keyboard-interactive authenticates via interactive challenge`() {
+        reconfigureSshd(
+            "UsePAM yes",
+            "KbdInteractiveAuthentication yes",
+            "AuthenticationMethods publickey,keyboard-interactive",
+        )
+        service.loadedKeypairs["authorized"] = authorizedKey
+        runBlocking {
+            whenever(bridge.promptForInput(any(), eq(false))).thenReturn(PASSWORD)
+        }
+
+        val ssh = connect()
+        runBlocking {
+            verify(bridge, atLeastOnce()).promptForInput(any(), eq(false))
+            verify(bridge, never()).promptForPassword()
+        }
+        val marker = marker("MFA_KBI")
+        send(ssh, printMarker(marker))
+        readUntil(ssh, "$marker\r\n")
+    }
+
+    @Test
+    fun `MFA publickey plus password fails without prompting for password when key is unauthorized`() {
+        reconfigureSshd("AuthenticationMethods publickey,password")
+        service.loadedKeypairs["wrong"] = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+
+        val ssh = SSH(host, bridge, service, repository)
+        transport = ssh
+        var failure: IOException? = null
+        try {
+            boundedIo { ssh.connect() }
+        } catch (expected: IOException) {
+            failure = expected
+        }
+        assertTrue("Unauthorized key must fail MFA authentication", failure != null)
+        assertFalse("Failed MFA connection must not report connected", ssh.isConnected())
+        runBlocking {
+            verify(bridge, never()).promptForPassword()
+            verify(bridge, never()).promptForInput(any(), any())
+        }
+    }
+
+    private fun reconfigureSshd(vararg directives: String) {
+        val appended = directives.joinToString("\n")
+        val script =
+            listOf(
+                "set -e",
+                "printf '\\n%s\\n' \"$appended\" >> /config/sshd/sshd_config",
+                "old_pid=\$(pgrep -f '/usr/sbin/sshd.pam' | head -n 1 || true)",
+                "s6-svc -r /run/service/svc-openssh-server",
+                "n=0",
+                "while [ \"\$n\" -lt 50 ]; do",
+                "    new_pid=\$(pgrep -f '/usr/sbin/sshd.pam' | head -n 1 || true)",
+                "    if [ -n \"\$new_pid\" ] && [ \"\$new_pid\" != \"\$old_pid\" ] && nc -z localhost $SSH_PORT; then",
+                "        exit 0",
+                "    fi",
+                "    n=\$((n + 1))",
+                "    sleep 0.1",
+                "done",
+                "echo 'sshd failed to restart cleanly' >&2",
+                "exit 1",
+            ).joinToString("\n")
+        val result = container.execInContainer("sh", "-c", script)
+        assertEquals(
+            "Failed to reconfigure sshd: stdout=${result.stdout} stderr=${result.stderr}",
+            0,
+            result.exitCode,
+        )
+    }
+
     private fun send(ssh: SSH, command: String) {
         boundedIo {
             ssh.write("$command\n".toByteArray(Charsets.UTF_8))

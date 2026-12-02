@@ -30,8 +30,14 @@ internal class TerminalAuthHandler(
         private set
     var passwordRequests = 0
         private set
+    var signatureCount = 0
+        private set
+    var lastAvailableMethods: Set<String> = emptySet()
+        private set
+    private var signedInCurrentAttempt = false
 
     override suspend fun onAuthMethodsAvailable(methods: Set<String>) {
+        lastAvailableMethods = methods
         Timber.d("SSH: Server authentication methods: ${methods.joinToString()}")
     }
 
@@ -45,9 +51,14 @@ internal class TerminalAuthHandler(
             }
             keys = pairs.mapNotNull { pair ->
                 try {
-                    SshSigning.encodePublicKey(pair) to pair
+                    val encoded = if (DsaSshSigner.isDsaKeyPair(pair)) {
+                        DsaSshSigner.encodePublicKey(pair)
+                    } else {
+                        SshSigning.encodePublicKey(pair)
+                    }
+                    encoded to pair
                 } catch (e: Exception) {
-                    Timber.w(e, "SSH: Unable to encode authentication key")
+                    Timber.w(e, "SSH: Unable to encode authentication key (${pair.public.algorithm})")
                     null
                 }
             }
@@ -76,7 +87,15 @@ internal class TerminalAuthHandler(
         return try {
             // cbssh may upgrade an ssh-rsa blob to rsa-sha2-512/256. Sign with
             // the negotiated algorithm supplied by the callback, never SHA-1 by default.
-            SshSigning.signWithKeyPair(key.algorithmName, pair, dataToSign)
+            // Legacy DSA keys are signed locally via RFC 4253 DsaSshSigner.
+            val signature = if (key.algorithmName == DsaSshSigner.ALGORITHM && DsaSshSigner.isDsaKeyPair(pair)) {
+                DsaSshSigner.sign(pair, dataToSign)
+            } else {
+                SshSigning.signWithKeyPair(key.algorithmName, pair, dataToSign)
+            }
+            signedInCurrentAttempt = true
+            signatureCount++
+            signature
         } catch (e: Exception) {
             Timber.w(e, "SSH: Unable to sign authentication request")
             null
@@ -107,6 +126,13 @@ internal class TerminalAuthHandler(
     }
 
     override suspend fun onPasswordNeeded(): String? {
+        if (signedInCurrentAttempt && "keyboard-interactive" !in lastAvailableMethods) {
+            // cbssh 0.5.1's signPublicKey() discards the server's updated allowedMethods
+            // on partial success (MFA). Do not spend a saved password or prompt the user
+            // against stale pre-signature methods; let the transport refresh methods first.
+            Timber.d("SSH: Deferring password auth until post-signature allowed methods are refreshed")
+            return null
+        }
         passwordRequests++
         Timber.d("SSH: Password authentication requested")
         // Reaching password after keyboard-interactive means that phase failed.
@@ -140,6 +166,7 @@ internal class TerminalAuthHandler(
     }
 
     fun onAttemptFinished(success: Boolean) {
+        signedInCurrentAttempt = false
         if (success) {
             candidatePassword?.let { CredentialStore.putPassword(host.id, it, remember = host.stayConnected) }
             candidatePassword = null
