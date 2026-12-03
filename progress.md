@@ -1,3 +1,8 @@
+## 2026-12-02 22:16 — ClientSSH
+**Summary**: Bloque A completado: pulida la configuración de cbssh 0.6.10 en CbsshTerminalTransport y SftpClient2 (handshakeTimeoutMs=0L con withNetworkDeadline(prompting), log de algoritmos negociados en terminal, SshClientConfig unificado en SftpClient2 con TextSanitizer, sftpWindowSize=16 MiB, eliminación de rekeyBytesLimit=8 GiB obsoleto y rethrow de CancellationException) + SftpClient2ConfigTest. SSH.kt/Trilead intacto y por defecto.
+**Verified**: ./init.sh BUILD SUCCESSFUL (169 unit tests, 0 fallos; +2 nuevos en SftpClient2ConfigTest), ./gradlew integrationTest BUILD SUCCESSFUL (25/25 Docker OpenSSH: 15 terminal incl. 4 MFA + 10 SFTP), ./gradlew -PuseCbsshTerminal=true assembleDebug y ./gradlew assembleDebug (Trilead default) BUILD SUCCESSFUL, git diff SSH.kt vacío.
+**Completed**: none
+---
 ## 2026-12-02 19:56 — ClientSSH
 **Summary**: Paso 1 completado: actualizado cbssh de 0.5.1-SNAPSHOT (mavenLocal) a 0.6.10 oficial de Maven Central (con PR #273 y MFA nativo), eliminado workaround MFA de 0.5.1 (MethodRefreshAuthHandler) y eliminado DsaSshSigner dejando rechazo explícito para claves DSA asignadas; mantenidos los 4 tests Docker de MFA validando 0.6.10 real. SSH.kt/Trilead intacto y por defecto.
 **Verified**: ./init.sh BUILD SUCCESSFUL (167 unit tests, 0 fallos), ./gradlew integrationTest BUILD SUCCESSFUL (25/25 Docker OpenSSH: 15 terminal incl. 4 MFA nativos en 0.6.10 + 10 SFTP), ./gradlew -PuseCbsshTerminal=true assembleDebug, ./gradlew assembleDebug y ./gradlew assembleRelease (R8) BUILD SUCCESSFUL, :app:dependencies confirma org.connectbot.sshlib:sshlib:0.6.10 + protocol:0.6.10, git diff SSH.kt vacío.
@@ -146,10 +151,4 @@
 ## 2026-09-03 03:36 — ClientSSH
 **Summary**: Revisada la captura real en /pictures. El 'mini teclado' era ConsoleKeyBar (barra propia de 44dp con flechas, Tab e icono de teclado), no Gboard. La barra estaba superpuesta con Alignment.BottomCenter mientras TerminalView ocupaba fillMaxSize, por eso la última fila/prompt quedaba debajo. Revertido el cambio anterior de imeAnimationTarget porque no correspondía. Fix real: constante compartida consoleKeyBarHeight=44.dp y padding inferior de esa altura en el viewport Terminal cuando !imeVisible, permitiendo que TerminalView recalcule sus filas por encima de la barra.
 **Verified**: git diff --check limpio; ./gradlew compileDebugKotlin testDebugUnitTest BUILD SUCCESSFUL; ./init.sh BUILD SUCCESSFUL. Pendiente validación visual en dispositivo.
-**Completed**: none
----
----
-## 2026-09-03 03:27 — ClientSSH
-**Summary**: Corregido el padding de la consola SSH cuando Gboard se minimiza y deja una barra/mini teclado. ConsoleScreen mezclaba WindowInsets.ime para detectar visibilidad con WindowInsets.imeAnimationTarget para el layout; el target no representa necesariamente la altura visible del teclado compacto y causaba solapamiento o padding residual. Se reemplazaron ambos usos de imeAnimationTarget por WindowInsets.ime y se eliminó el import. Cambio limitado a ConsoleScreen.kt, sin tocar los cambios pendientes previos.
-**Verified**: ./gradlew compileDebugKotlin testDebugUnitTest BUILD SUCCESSFUL; ./init.sh BUILD SUCCESSFUL. Pendiente validación visual en dispositivo con Gboard minimizado.
 **Completed**: none

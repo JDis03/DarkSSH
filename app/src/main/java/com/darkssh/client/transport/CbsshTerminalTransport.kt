@@ -91,6 +91,10 @@ class CbsshTerminalTransport(
                     hostKeyVerifier = verifier
                     enableCompression = this@CbsshTerminalTransport.host.compression
                     keepAliveIntervalMs = 20_000L
+                    // Disable cbssh's internal handshake deadline so reading an interactive
+                    // host-key prompt cannot time out at 30s; withNetworkDeadline(prompting)
+                    // still bounds network stalls while pausing during user dialogs.
+                    handshakeTimeoutMs = 0L
                     // A short-lived OS detection channel must not retire the transport.
                     autoDisconnectOnLastChannelClose = false
                     hostKeyAlgorithms = HostKeyPolicy.preferredAlgorithms(
@@ -104,7 +108,7 @@ class CbsshTerminalTransport(
                 val result = withNetworkDeadline(prompting) { client.connect() }
                 ensureActive() // Some library entry points convert cancellation to a Result.
                 when (result) {
-                    ConnectResult.Success -> Unit
+                    ConnectResult.Success -> logNegotiatedAlgorithms(client)
                     is ConnectResult.HostKeyRejected -> throw IOException(
                         if (verifier.hostKeyChanged) HOST_KEY_CHANGED_MESSAGE else "Host key rejected",
                     )
@@ -276,6 +280,21 @@ class CbsshTerminalTransport(
                 }
             }
         }
+    }
+
+    private fun logNegotiatedAlgorithms(client: SshClient) {
+        val info = client.connectionInfo ?: return
+        val pq = if (info.isPostQuantumSecure) " [post-quantum]" else ""
+        Timber.i(
+            "SSH: Negotiated kex=%s%s hostkey=%s cipher=%s/%s mac=%s/%s",
+            info.kexAlgorithm,
+            pq,
+            info.serverHostKeyAlgorithm,
+            info.encryptionAlgorithmC2S,
+            info.encryptionAlgorithmS2C,
+            info.macAlgorithmC2S ?: "(aead)",
+            info.macAlgorithmS2C ?: "(aead)",
+        )
     }
 
     override fun isConnected(): Boolean = connected

@@ -23,6 +23,7 @@ import com.darkssh.client.transport.ISftpClient
 import com.darkssh.client.transport.SftpEntry
 import com.darkssh.client.transport.TransferProgress
 import com.darkssh.client.util.DebugLogger
+import com.darkssh.client.util.TextSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -30,6 +31,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -125,6 +127,13 @@ class SftpClient2(
          * data copy — see [copyFileViaSsh]. Checked against [SftpClient.extensions].
          */
         private const val EXT_COPY_DATA = "copy-data"
+
+        /**
+         * SFTP channel receive window (16 MiB, validated on device at 28-32 MB/s; cbssh 0.6.10
+         * defaults to 8 MiB).
+         */
+        internal const val SFTP_WINDOW_SIZE_BYTES = 16 * 1024 * 1024
+        private const val KEEP_ALIVE_INTERVAL_MS = 15_000L
     }
 
     override val isConnected: Boolean
@@ -151,11 +160,16 @@ class SftpClient2(
             emptyList()
         }
 
-    private fun buildHostKeyVerifier(): HostKeyVerifier {
+    private fun buildHostKeyVerifier(prompting: MutableStateFlow<Boolean>): HostKeyVerifier {
         val repo = knownHostRepository
         return if (repo != null) {
             DarkSshHostKeyVerifier(host, repo, tag = "SftpHostKey") { algo, fingerprints ->
-                onUnknownHostKey?.invoke(algo, fingerprints) ?: false
+                prompting.value = true
+                try {
+                    onUnknownHostKey?.invoke(algo, fingerprints) ?: false
+                } finally {
+                    prompting.value = false
+                }
             }
         } else {
             object : HostKeyVerifier {
@@ -169,6 +183,29 @@ class SftpClient2(
             }
         }
     }
+
+    internal fun buildSshClientConfig(
+        verifier: HostKeyVerifier,
+        knownKeyTypes: List<String>,
+    ): org.connectbot.sshlib.SshClientConfig =
+        org.connectbot.sshlib.SshClientConfig {
+            host = TextSanitizer.sanitizeStrict(this@SftpClient2.host.hostname)
+            port = if (this@SftpClient2.host.port <= 0) 22 else this@SftpClient2.host.port
+            this.hostKeyVerifier = verifier
+            // Prefer already-pinned key types (see HostKeyPolicy).
+            if (knownKeyTypes.isNotEmpty()) {
+                hostKeyAlgorithms =
+                    HostKeyPolicy
+                        .preferredAlgorithms(knownKeyTypes, hostKeyAlgorithms.split(",").filter { it.isNotEmpty() })
+                        .joinToString(",")
+            }
+            // Keep alive every 15s (SSH_MSG_IGNORE) so VPN/NAT/firewalls don't drop idle links.
+            keepAliveIntervalMs = KEEP_ALIVE_INTERVAL_MS
+            // Disable cbssh's internal handshake deadline so reading an interactive host-key
+            // prompt cannot time out at 30s; withNetworkDeadline(prompting) bounds network stalls.
+            handshakeTimeoutMs = 0L
+            sftpWindowSize = SFTP_WINDOW_SIZE_BYTES
+        }
 
     /**
      * Logs the algorithms actually negotiated for this connection (KEX, host key, cipher,
@@ -214,41 +251,23 @@ class SftpClient2(
     override suspend fun connectWithPassword(password: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
-                val verifier = buildHostKeyVerifier()
+                val prompting = MutableStateFlow(false)
+                val verifier = buildHostKeyVerifier(prompting)
                 val knownKeyTypes = knownHostKeyTypes()
+                val username = TextSanitizer.sanitize(host.username)
 
-                val client =
-                    SshClient(
-                        config =
-                            org.connectbot.sshlib.SshClientConfig {
-                                host = this@SftpClient2.host.hostname
-                                port = if (this@SftpClient2.host.port <= 0) 22 else this@SftpClient2.host.port
-                                this.hostKeyVerifier = verifier
-                                // Prefer already-pinned key types (see HostKeyPolicy).
-                                if (knownKeyTypes.isNotEmpty()) {
-                                    hostKeyAlgorithms =
-                                        HostKeyPolicy
-                                            .preferredAlgorithms(knownKeyTypes, hostKeyAlgorithms.split(",").filter { it.isNotEmpty() })
-                                            .joinToString(",")
-                                }
-                                // Keep alive cada 15s — evita que VPN/NAT/firewalls
-                                // maten la conexión durante idle (envía SSH_MSG_IGNORE).
-                                keepAliveIntervalMs = 15_000L
-                                // quality-017: el rekey de cbssh rompe las transferencias
-                                // grandes. Probado en dispositivo: con el default de 1 GiB el
-                                // upload moría en el chunk 8180/8192 (1 GiB), y al bajar el
-                                // límite a 512 MiB murió en el chunk 4088/4096 (512 MiB) —
-                                // o sea la falla SIGUE al umbral, no a la red ni al servidor.
-                                // Hasta arreglar el rekey en cbssh (upstream), se corre el
-                                // umbral por encima de cualquier transferencia realista para
-                                // que el cliente no dispare un rekey en medio del upload.
-                                // El servidor igual pide el suyo cada 1 GiB, y ese caso es
-                                // justamente lo que este valor deja medir por separado.
-                                rekeyBytesLimit = 8L * 1024 * 1024 * 1024
-                            },
-                    )
+                val client = SshClient(config = buildSshClientConfig(verifier, knownKeyTypes))
 
-                when (val connectResult = client.connect()) {
+                val connectResult =
+                    try {
+                        withNetworkDeadline(prompting) { client.connect() }
+                    } catch (e: Exception) {
+                        withContext(NonCancellable) { runCatching { client.disconnect() } }
+                        if (e is CancellationException) throw e
+                        return@withContext Result.failure(e)
+                    }
+
+                when (connectResult) {
                     is ConnectResult.Success -> { /* continue */ }
 
                     is ConnectResult.TransportError -> {
@@ -275,7 +294,7 @@ class SftpClient2(
                     }
                 }
 
-                when (val authResult = client.authenticatePassword(host.username, password)) {
+                when (val authResult = client.authenticatePassword(username, password)) {
                     is AuthResult.Success -> { /* continue */ }
 
                     is AuthResult.Error -> {
@@ -313,6 +332,8 @@ class SftpClient2(
                 DebugLogger.i("SftpClient2", "✅ Conectado (password) a ${host.hostname}:${host.port} como ${host.username} [$engineInfo]")
                 logNegotiatedAlgorithms(client)
                 Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.e(e, "cbssh SFTP connect+auth failed")
                 DebugLogger.e("SftpClient2", "❌ Error conectando a ${host.hostname}: ${e.message}")
@@ -329,41 +350,23 @@ class SftpClient2(
     override suspend fun connectWithKey(keyPair: KeyPair): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
-                val verifier = buildHostKeyVerifier()
+                val prompting = MutableStateFlow(false)
+                val verifier = buildHostKeyVerifier(prompting)
                 val knownKeyTypes = knownHostKeyTypes()
+                val username = TextSanitizer.sanitize(host.username)
 
-                val client =
-                    SshClient(
-                        config =
-                            org.connectbot.sshlib.SshClientConfig {
-                                host = this@SftpClient2.host.hostname
-                                port = if (this@SftpClient2.host.port <= 0) 22 else this@SftpClient2.host.port
-                                this.hostKeyVerifier = verifier
-                                // Prefer already-pinned key types (see HostKeyPolicy).
-                                if (knownKeyTypes.isNotEmpty()) {
-                                    hostKeyAlgorithms =
-                                        HostKeyPolicy
-                                            .preferredAlgorithms(knownKeyTypes, hostKeyAlgorithms.split(",").filter { it.isNotEmpty() })
-                                            .joinToString(",")
-                                }
-                                // Keep alive cada 15s — evita que VPN/NAT/firewalls
-                                // maten la conexión durante idle (envía SSH_MSG_IGNORE).
-                                keepAliveIntervalMs = 15_000L
-                                // quality-017: el rekey de cbssh rompe las transferencias
-                                // grandes. Probado en dispositivo: con el default de 1 GiB el
-                                // upload moría en el chunk 8180/8192 (1 GiB), y al bajar el
-                                // límite a 512 MiB murió en el chunk 4088/4096 (512 MiB) —
-                                // o sea la falla SIGUE al umbral, no a la red ni al servidor.
-                                // Hasta arreglar el rekey en cbssh (upstream), se corre el
-                                // umbral por encima de cualquier transferencia realista para
-                                // que el cliente no dispare un rekey en medio del upload.
-                                // El servidor igual pide el suyo cada 1 GiB, y ese caso es
-                                // justamente lo que este valor deja medir por separado.
-                                rekeyBytesLimit = 8L * 1024 * 1024 * 1024
-                            },
-                    )
+                val client = SshClient(config = buildSshClientConfig(verifier, knownKeyTypes))
 
-                when (val connectResult = client.connect()) {
+                val connectResult =
+                    try {
+                        withNetworkDeadline(prompting) { client.connect() }
+                    } catch (e: Exception) {
+                        withContext(NonCancellable) { runCatching { client.disconnect() } }
+                        if (e is CancellationException) throw e
+                        return@withContext Result.failure(e)
+                    }
+
+                when (connectResult) {
                     is ConnectResult.Success -> { /* continue */ }
 
                     is ConnectResult.TransportError -> {
@@ -397,7 +400,7 @@ class SftpClient2(
                 when (
                     val authResult =
                         client.authenticatePublicKey(
-                            username = host.username,
+                            username = username,
                             privateKeyData = pemData,
                             passphrase = null,
                         )
@@ -439,6 +442,8 @@ class SftpClient2(
                 DebugLogger.i("SftpClient2", "✅ Conectado (pubkey) a ${host.hostname}:${host.port} como ${host.username} [$engineInfo]")
                 logNegotiatedAlgorithms(client)
                 Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.e(e, "cbssh SFTP pubkey auth failed")
                 DebugLogger.e("SftpClient2", "❌ Error conectando (pubkey) a ${host.hostname}: ${e.message}")
