@@ -5,14 +5,11 @@ import androidx.lifecycle.viewModelScope
 import com.darkssh.client.data.entity.Pubkey
 import com.darkssh.client.data.repository.PubkeyRepository
 import com.darkssh.client.util.PubkeyUtils
-import com.trilead.ssh2.crypto.keys.Ed25519Provider
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import java.security.KeyPairGenerator
-import java.security.SecureRandom
 import javax.inject.Inject
 
 @HiltViewModel
@@ -59,14 +56,7 @@ class GeneratePubkeyViewModel
 
             viewModelScope.launch(Dispatchers.IO) {
                 try {
-                    if (keyType == PubkeyUtils.KeyType.ED25519) {
-                        Ed25519Provider.insertIfNeeded()
-                    }
-
-                    val keyPairGen = KeyPairGenerator.getInstance(keyType)
-                    val random = SecureRandom()
-                    keyPairGen.initialize(bits, random)
-                    val keyPair = keyPairGen.generateKeyPair()
+                    val keyPair = PubkeyUtils.generateKeyPair(keyType, bits)
 
                     val encrypted = !password.isNullOrBlank()
                     val privateKeyData =

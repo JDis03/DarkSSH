@@ -132,9 +132,7 @@ class PubkeyListViewModel
 
                     val authorizedKeysLine =
                         withContext(Dispatchers.Default) {
-                            val publicKey = PubkeyUtils.decodePublic(pubkey.publicKey, pubkey.type)
-                            com.trilead.ssh2.crypto.PublicKeyUtils
-                                .toAuthorizedKeysFormat(publicKey, pubkey.nickname)
+                            PubkeyUtils.toAuthorizedKeysFormat(pubkey)
                         }
 
                     val clip = ClipData.newPlainText("Public Key", authorizedKeysLine)

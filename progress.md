@@ -1,3 +1,8 @@
+## 2026-12-02 22:26 — ClientSSH
+**Summary**: Bloque B completado: migrados PubkeyUtils, GeneratePubkeyViewModel y PubkeyListViewModel de Trilead a cbssh 0.6.10 (SshKeys + SshSigning), con fallback Ed25519 RFC 8410 para Android API 24-32 y eliminada la opción DSA de GeneratePubkeyScreen; añadidos 6 unit tests en PubkeyUtilsTest. Ya no quedan imports de com.trilead fuera de SSH.kt y OsDetector(Connection). SSH.kt/Trilead intacto y por defecto.
+**Verified**: ./init.sh BUILD SUCCESSFUL (175 unit tests, 0 fallos; +6 en PubkeyUtilsTest), ./gradlew integrationTest BUILD SUCCESSFUL (25/25 Docker OpenSSH), ./gradlew -PuseCbsshTerminal=true assembleDebug, ./gradlew assembleDebug y ./gradlew assembleRelease (R8) BUILD SUCCESSFUL, grep com.trilead solo muestra SSH.kt y OsDetector.kt:46, git diff SSH.kt vacío.
+**Completed**: none
+---
 ## 2026-12-02 22:16 — ClientSSH
 **Summary**: Bloque A completado: pulida la configuración de cbssh 0.6.10 en CbsshTerminalTransport y SftpClient2 (handshakeTimeoutMs=0L con withNetworkDeadline(prompting), log de algoritmos negociados en terminal, SshClientConfig unificado en SftpClient2 con TextSanitizer, sftpWindowSize=16 MiB, eliminación de rekeyBytesLimit=8 GiB obsoleto y rethrow de CancellationException) + SftpClient2ConfigTest. SSH.kt/Trilead intacto y por defecto.
 **Verified**: ./init.sh BUILD SUCCESSFUL (169 unit tests, 0 fallos; +2 nuevos en SftpClient2ConfigTest), ./gradlew integrationTest BUILD SUCCESSFUL (25/25 Docker OpenSSH: 15 terminal incl. 4 MFA + 10 SFTP), ./gradlew -PuseCbsshTerminal=true assembleDebug y ./gradlew assembleDebug (Trilead default) BUILD SUCCESSFUL, git diff SSH.kt vacío.
@@ -145,10 +150,4 @@
 ## 2026-09-03 04:04 — ClientSSH
 **Summary**: Usuario confirmó en dispositivo que el fix real de ConsoleKeyBar funcionó: el viewport del terminal ahora reserva los 44dp de la barra propia cuando el teclado del sistema está cerrado, por lo que la última fila/prompt ya no queda oculta. TODO de validación visual completado.
 **Verified**: Confirmación directa del usuario en dispositivo; validación automatizada previa: compileDebugKotlin, testDebugUnitTest e init.sh exitosos.
-**Completed**: none
----
----
-## 2026-09-03 03:36 — ClientSSH
-**Summary**: Revisada la captura real en /pictures. El 'mini teclado' era ConsoleKeyBar (barra propia de 44dp con flechas, Tab e icono de teclado), no Gboard. La barra estaba superpuesta con Alignment.BottomCenter mientras TerminalView ocupaba fillMaxSize, por eso la última fila/prompt quedaba debajo. Revertido el cambio anterior de imeAnimationTarget porque no correspondía. Fix real: constante compartida consoleKeyBarHeight=44.dp y padding inferior de esa altura en el viewport Terminal cuando !imeVisible, permitiendo que TerminalView recalcule sus filas por encima de la barra.
-**Verified**: git diff --check limpio; ./gradlew compileDebugKotlin testDebugUnitTest BUILD SUCCESSFUL; ./init.sh BUILD SUCCESSFUL. Pendiente validación visual en dispositivo.
 **Completed**: none

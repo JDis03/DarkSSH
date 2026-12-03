@@ -142,12 +142,6 @@ fun GeneratePubkeyScreen(
                 enabled = !isGenerating,
             )
             KeyTypeOption(
-                label = "DSA",
-                selected = selectedKeyType == PubkeyUtils.KeyType.DSA,
-                onClick = { selectedKeyType = PubkeyUtils.KeyType.DSA },
-                enabled = !isGenerating,
-            )
-            KeyTypeOption(
                 label = "ECDSA",
                 selected = selectedKeyType == PubkeyUtils.KeyType.EC,
                 onClick = { selectedKeyType = PubkeyUtils.KeyType.EC },
