@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -46,14 +47,17 @@ fun MainScreen(
     tabManager: TabManager = hiltViewModel(),
     hostListViewModel: HostListViewModel = hiltViewModel(),
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var showServerSettings by remember { mutableStateOf(false) }
-    var showDebugLogs by remember { mutableStateOf(false) }
-    var showSshKeys by remember { mutableStateOf(false) }
-    var showGenerateKey by remember { mutableStateOf(false) }
+    // rememberSaveable: navigation state must survive Activity recreation (rotation on
+    // devices/configs not covered by android:configChanges, uiMode, process death) —
+    // otherwise the UI jumps back to Hosts and live sessions look disconnected (bug-026).
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showServerSettings by rememberSaveable { mutableStateOf(false) }
+    var showDebugLogs by rememberSaveable { mutableStateOf(false) }
+    var showSshKeys by rememberSaveable { mutableStateOf(false) }
+    var showGenerateKey by rememberSaveable { mutableStateOf(false) }
     var showExitDialog by remember { mutableStateOf(false) }
-    var showHostEditor by remember { mutableStateOf(false) }
-    var editingHostId by remember { mutableStateOf<Long?>(null) }
+    var showHostEditor by rememberSaveable { mutableStateOf(false) }
+    var editingHostId by rememberSaveable { mutableStateOf<Long?>(null) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var hostToDelete by remember { mutableStateOf<Host?>(null) }
     
