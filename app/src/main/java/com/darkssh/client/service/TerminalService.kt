@@ -22,13 +22,18 @@ import com.darkssh.client.data.repository.KnownHostRepository
 import com.darkssh.client.data.repository.PubkeyRepository
 import com.darkssh.client.transport.ISftpClient
 import com.darkssh.client.ui.MainActivity
+import com.darkssh.client.util.AppPreferences
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -85,6 +90,15 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
 
     private val _activeBridge = MutableStateFlow<TerminalBridge?>(null)
     val activeBridge: StateFlow<TerminalBridge?> = _activeBridge
+
+    private val _isNetworkAvailable = MutableStateFlow(true)
+    val isNetworkAvailable: StateFlow<Boolean> = _isNetworkAvailable.asStateFlow()
+
+    private val _networkLostEvents = MutableSharedFlow<Long>(extraBufferCapacity = 8)
+    val networkLostEvents: SharedFlow<Long> = _networkLostEvents.asSharedFlow()
+
+    private val _networkRestoredEvents = MutableSharedFlow<ConnectivityMonitor.NetworkInfo>(extraBufferCapacity = 8)
+    val networkRestoredEvents: SharedFlow<ConnectivityMonitor.NetworkInfo> = _networkRestoredEvents.asSharedFlow()
 
     private val sftpClients = ConcurrentHashMap<Long, ISftpClient>()
 
@@ -245,12 +259,19 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
         _bridges.value.forEach { bridge ->
             bridge.onNetworkLost(network, lostIpAddresses)
         }
+        val stillConnected = runCatching { connectivityMonitor.getCurrentNetworkInfo()?.isConnected == true }.getOrDefault(false)
+        _isNetworkAvailable.value = stillConnected
+        _networkLostEvents.tryEmit(System.currentTimeMillis())
     }
 
     override fun onConnectivityRestored(networkInfo: ConnectivityMonitor.NetworkInfo) {
         Timber.d("TerminalService: Network restored ($networkInfo) - notifying bridges")
+        _isNetworkAvailable.value = networkInfo.isConnected
         _bridges.value.forEach { bridge ->
             bridge.onNetworkRestored(networkInfo)
+        }
+        if (networkInfo.isConnected && networkInfo.ipAddresses.isNotEmpty()) {
+            _networkRestoredEvents.tryEmit(networkInfo)
         }
     }
 
@@ -267,7 +288,17 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
         tabId: String? = null,
     ): TerminalBridge {
         Timber.d("TerminalService: openConnection called for ${host.nickname} (hostId=${host.id}, tabId=$tabId)")
-        val bridge = TerminalBridge(host, this, knownHostRepository, tabRepository, clipboardManager, tabId)
+        val savedFontSize = runCatching { AppPreferences.getTerminalFontSize(this) }.getOrDefault(14f)
+        val bridge =
+            TerminalBridge(
+                host = host,
+                terminalService = this,
+                knownHostRepository = knownHostRepository,
+                tabRepository = tabRepository,
+                clipboardManager = clipboardManager,
+                tabId = tabId,
+                initialFontSize = savedFontSize,
+            )
         _bridges.value = _bridges.value + bridge
 
         // Auto-set as active bridge if this is the first bridge or no active bridge

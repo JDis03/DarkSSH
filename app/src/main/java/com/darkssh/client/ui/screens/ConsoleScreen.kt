@@ -82,15 +82,20 @@ fun ConsoleScreen(
     isActive: Boolean = true,
     viewModel: ConsoleViewModel = hiltViewModel(key = tabId ?: "console_$hostId"),
 ) {
+    val context = LocalContext.current
+    val defaultFontSize = remember { AppPreferences.getTerminalFontSize(context) }
     val bridge by viewModel.bridge.collectAsState()
     val host by viewModel.host.collectAsState()
     val isDisconnected by viewModel.isDisconnected.collectAsState()
     val disconnectMessage by viewModel.disconnectMessage.collectAsState()
     val disconnectReason by viewModel.disconnectReason.collectAsState()
+    val isWaitingForNetwork by viewModel.isWaitingForNetwork.collectAsState()
+    val isAutoReconnecting by viewModel.isAutoReconnecting.collectAsState()
+    val reconnectStatusMessage by viewModel.reconnectStatusMessage.collectAsState()
     val isConnected by bridge?.isConnected?.collectAsState() ?: remember { mutableStateOf(false) }
     val currentPrompt by bridge?.promptRequest?.collectAsState()
         ?: remember { mutableStateOf(null) }
-    val fontSize by bridge?.fontSize?.collectAsState() ?: remember { mutableStateOf(14f) }
+    val fontSize by bridge?.fontSize?.collectAsState() ?: remember { mutableStateOf(defaultFontSize) }
     val networkStatusMessage by bridge?.networkStatusMessage?.collectAsState()
         ?: remember { mutableStateOf(null) }
 
@@ -101,7 +106,6 @@ fun ConsoleScreen(
     var forceShowKeyboardTrigger by remember { mutableStateOf(0) }
     var prevIsActive by remember { mutableStateOf(false) }
 
-    val context = LocalContext.current
     val terminalTypeface = remember {
         val preset = AppPreferences.getTerminalFont(context)
         FontManager.getTypeface(context, preset)
@@ -268,6 +272,12 @@ fun ConsoleScreen(
                         if (direction > 0) currentBridge.increaseFontSize()
                         else currentBridge.decreaseFontSize()
                     },
+                )
+            } else if (isWaitingForNetwork || isAutoReconnecting) {
+                ReconnectingOverlay(
+                    status = reconnectStatusMessage ?: "Reconnecting...",
+                    onReconnectNow = { viewModel.reconnect() },
+                    onClose = onBack,
                 )
             } else if (isDisconnected && disconnectReason != com.darkssh.client.service.DisconnectReason.USER_REQUESTED) {
                 // Only show reconnect overlay if disconnect was NOT user-requested
@@ -446,6 +456,38 @@ private fun ConsoleKeyBar(
             }
             IconButton(onClick = onShowKeyboard) {
                 Icon(Icons.Default.Keyboard, contentDescription = "Show Keyboard")
+            }
+        }
+    }
+}
+
+@Suppress("ktlint:standard:function-naming")
+@Composable
+private fun ReconnectingOverlay(
+    status: String,
+    onReconnectNow: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            CircularProgressIndicator()
+            Text(
+                status,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Row(modifier = Modifier.padding(top = 8.dp)) {
+                Button(onClick = onReconnectNow, modifier = Modifier.padding(end = 8.dp)) {
+                    Text("Reconnect")
+                }
+                TextButton(onClick = onClose) {
+                    Text("Close")
+                }
             }
         }
     }

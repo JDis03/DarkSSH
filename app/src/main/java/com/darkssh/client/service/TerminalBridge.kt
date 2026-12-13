@@ -42,8 +42,9 @@ class TerminalBridge(
     private val tabRepository: TabRepository,
     private val clipboardManager: ClipboardManager,
     val tabId: String? = null,
+    initialFontSize: Float = 14f,
 ) : TerminalSessionClient {
-    private val _fontSize = MutableStateFlow(14f)
+    private val _fontSize = MutableStateFlow(initialFontSize.coerceIn(8f, 36f))
     val fontSize: StateFlow<Float> = _fontSize
 
     private var lastFontResizeTime = 0L
@@ -52,18 +53,22 @@ class TerminalBridge(
         val now = System.currentTimeMillis()
         if (now - lastFontResizeTime < 80) return
         lastFontResizeTime = now
-        _fontSize.value = (_fontSize.value + 2f).coerceAtMost(36f)
+        val newSize = (_fontSize.value + 2f).coerceAtMost(36f)
+        _fontSize.value = newSize
+        runCatching { com.darkssh.client.util.AppPreferences.setTerminalFontSize(terminalService, newSize) }
         com.darkssh.client.util.DebugLogger.UI
-            .volumeZoom("UP", _fontSize.value)
+            .volumeZoom("UP", newSize)
     }
 
     fun decreaseFontSize() {
         val now = System.currentTimeMillis()
         if (now - lastFontResizeTime < 80) return
         lastFontResizeTime = now
-        _fontSize.value = (_fontSize.value - 2f).coerceAtLeast(8f)
+        val newSize = (_fontSize.value - 2f).coerceAtLeast(8f)
+        _fontSize.value = newSize
+        runCatching { com.darkssh.client.util.AppPreferences.setTerminalFontSize(terminalService, newSize) }
         com.darkssh.client.util.DebugLogger.UI
-            .volumeZoom("DOWN", _fontSize.value)
+            .volumeZoom("DOWN", newSize)
     }
 
     /**

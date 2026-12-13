@@ -9,9 +9,26 @@ import androidx.core.content.edit
 object AppPreferences {
     private const val PREFS_NAME = "darkssh_prefs"
     private const val KEY_TERMINAL_FONT = "terminal_font"
+    private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size"
     private const val KEY_SFTP_SORT_BY = "sftp_sort_by"
     private const val KEY_SFTP_SORT_ASCENDING = "sftp_sort_ascending"
     private const val KEY_SFTP_SHOW_HIDDEN = "sftp_show_hidden"
+    private const val DEFAULT_TERMINAL_FONT_SIZE = 14f
+
+    fun getTerminalFontSize(context: Context): Float =
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getFloat(KEY_TERMINAL_FONT_SIZE, DEFAULT_TERMINAL_FONT_SIZE)
+            .coerceIn(8f, 36f)
+
+    fun setTerminalFontSize(
+        context: Context,
+        size: Float,
+    ) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            putFloat(KEY_TERMINAL_FONT_SIZE, size.coerceIn(8f, 36f))
+        }
+    }
 
     fun getTerminalFont(context: Context): FontManager.FontPreset {
         val name =
