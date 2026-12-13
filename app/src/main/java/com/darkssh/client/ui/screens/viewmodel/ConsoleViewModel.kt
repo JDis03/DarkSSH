@@ -64,8 +64,9 @@ class ConsoleViewModel
             currentTabId = tabId
             currentHostId = hostId
 
-            viewModelScope.launch {
-                val h = hostRepository.getHostById(hostId) ?: return@launch
+            connectionJob =
+                viewModelScope.launch {
+                    val h = hostRepository.getHostById(hostId) ?: return@launch
                 _host.value = h
 
                 val service = terminalService ?: return@launch

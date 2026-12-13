@@ -5,6 +5,7 @@ import android.net.Network
 import com.darkssh.client.data.entity.Host
 import com.darkssh.client.data.repository.KnownHostRepository
 import com.darkssh.client.data.repository.TabRepository
+import com.darkssh.client.transport.AbsTransport
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
@@ -250,5 +251,107 @@ class TerminalBridgeNetworkTest {
         assertTrue(bridge.isDisconnected.value)
         assertEquals(DisconnectReason.NETWORK_LOST, bridge.disconnectReason.value)
         verify(terminalService, times(1)).onBridgeDisconnected(bridge, DisconnectReason.NETWORK_LOST)
+    }
+
+    @Test
+    fun `onNetworkRestored with same IP disconnects when post-restore probe reports dead socket`() {
+        val bridge = createBridge()
+        val deadTransport = object : AbsTransport(host, bridge, terminalService) {
+            override fun connect() = Unit
+            override fun read(): Int = -1
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int = -1
+            override fun write(buffer: ByteArray) = Unit
+            override fun flush() = Unit
+            override fun close() = Unit
+            override fun isConnected(): Boolean = true
+            override fun isSessionOpen(): Boolean = true
+            override fun setDimensions(cols: Int, rows: Int, width: Int, height: Int) = Unit
+            override fun getNamespace(): String = "ssh://192.168.1.100:22"
+            override suspend fun probeConnection(timeoutMs: Long): Boolean = false
+        }
+        bridge.attachTransportForTest(deadTransport, connected = true)
+        bridge.captureNetworkState(
+            ConnectivityMonitor.NetworkInfo(
+                isConnected = true,
+                ipAddresses = setOf("192.168.1.50"),
+                networkId = "100",
+                networkType = 1,
+            ),
+        )
+
+        val lostNetwork = mock(Network::class.java)
+        bridge.onNetworkLost(lostNetwork, setOf("192.168.1.50"))
+        assertTrue(bridge.inGracePeriodFlow.value)
+
+        bridge.onNetworkRestored(
+            ConnectivityMonitor.NetworkInfo(
+                isConnected = true,
+                ipAddresses = setOf("192.168.1.50"),
+                networkId = "101",
+                networkType = 1,
+            ),
+        )
+
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (!bridge.isDisconnected.value && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+
+        assertTrue(bridge.isDisconnected.value)
+        assertEquals(DisconnectReason.NETWORK_LOST, bridge.disconnectReason.value)
+        verify(terminalService, times(1)).onBridgeDisconnected(bridge, DisconnectReason.NETWORK_LOST)
+        bridge.close()
+    }
+
+    @Test
+    fun `onNetworkRestored with same IP stays connected when post-restore probe succeeds`() {
+        val bridge = createBridge()
+        var probed = false
+        val aliveTransport = object : AbsTransport(host, bridge, terminalService) {
+            override fun connect() = Unit
+            override fun read(): Int = -1
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int = -1
+            override fun write(buffer: ByteArray) = Unit
+            override fun flush() = Unit
+            override fun close() = Unit
+            override fun isConnected(): Boolean = true
+            override fun isSessionOpen(): Boolean = true
+            override fun setDimensions(cols: Int, rows: Int, width: Int, height: Int) = Unit
+            override fun getNamespace(): String = "ssh://192.168.1.100:22"
+            override suspend fun probeConnection(timeoutMs: Long): Boolean {
+                probed = true
+                return true
+            }
+        }
+        bridge.attachTransportForTest(aliveTransport, connected = true)
+        bridge.captureNetworkState(
+            ConnectivityMonitor.NetworkInfo(
+                isConnected = true,
+                ipAddresses = setOf("192.168.1.50"),
+                networkId = "100",
+                networkType = 1,
+            ),
+        )
+
+        val lostNetwork = mock(Network::class.java)
+        bridge.onNetworkLost(lostNetwork, setOf("192.168.1.50"))
+        bridge.onNetworkRestored(
+            ConnectivityMonitor.NetworkInfo(
+                isConnected = true,
+                ipAddresses = setOf("192.168.1.50"),
+                networkId = "101",
+                networkType = 1,
+            ),
+        )
+
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (!probed && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+
+        assertTrue(probed)
+        assertFalse(bridge.isDisconnected.value)
+        assertNull(bridge.networkStatusMessage.value)
+        bridge.close()
     }
 }

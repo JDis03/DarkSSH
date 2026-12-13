@@ -10,34 +10,47 @@ import com.darkssh.client.terminal.emulator.TerminalSessionClient;
 
 import org.jetbrains.annotations.NotNull;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import timber.log.Timber;
 
 /**
  * A TerminalSession that uses SSH transport instead of a local PTY subprocess.
+ *
+ * <p>Thread-safety: {@link TerminalEmulator} is not thread-safe and is accessed by
+ * {@code TerminalView} on the Android main thread (rendering, resize, input). All incoming
+ * SSH bytes from {@link #append(byte[], int)} are queued safely from the Relay IO thread and
+ * drained into {@link TerminalEmulator#append(byte[], int)} exclusively on the main looper,
+ * matching Termux's {@code TerminalSession} threading contract.</p>
  */
 public class DarkTerminalSession extends TerminalSession {
 
     private static final int MSG_NEW_INPUT = 1;
+    /** Cap pre-attach / burst queue at 2 MiB so an unattached tab cannot OOM the process. */
+    private static final int MAX_PENDING_BYTES = 2 * 1024 * 1024;
+    /** Drain at most 64 KiB per main-looper turn so large output bursts never jank/ANR the UI. */
+    private static final int MAX_BYTES_PER_DRAIN = 64 * 1024;
 
     private TerminalEmulator mEmulator;
     private final TerminalSessionClient mClient;
     private final int mTranscriptRows;
-    private final Handler mMainThreadHandler = new MainThreadHandler();
-    private boolean mIsRunning = true;
-    private boolean mEmulatorInitialized = false;
+    private final Handler mMainThreadHandler = new MainThreadHandler(Looper.getMainLooper());
+    private volatile boolean mIsRunning = true;
 
-    /** Buffer for incoming data before emulator is initialized. */
-    private final List<byte[]> mPendingData = new ArrayList<>();
+    /** Thread-safe FIFO queue of incoming SSH output awaiting main-thread processing. */
+    private final ArrayDeque<byte[]> mPendingData = new ArrayDeque<>();
+    private int mPendingBytes = 0;
+    private boolean mDrainScheduled = false;
 
     /** Callback to receive keyboard input for SSH transport. */
     public interface KeyboardInputListener {
         void onKeyboardInput(byte[] data);
     }
 
-    private KeyboardInputListener mKeyboardListener;
+    private volatile KeyboardInputListener mKeyboardListener;
 
     public DarkTerminalSession(int transcriptRows, TerminalSessionClient client) {
         super("/bin/sh", "/", new String[0], new String[0], transcriptRows, client);
@@ -54,17 +67,10 @@ public class DarkTerminalSession extends TerminalSession {
         if (mEmulator == null) {
             Timber.d("DarkTerminalSession: Creating emulator %dx%d", columns, rows);
             mEmulator = new TerminalEmulator(this, columns, rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mClient);
-            mEmulatorInitialized = true;
-
-            synchronized (mPendingData) {
-                for (byte[] data : mPendingData) {
-                    mEmulator.append(data, data.length);
-                }
-                mPendingData.clear();
-            }
-            notifyScreenUpdate();
+            drainPendingOnMain();
         } else {
             mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
+            drainPendingOnMain();
         }
     }
 
@@ -75,34 +81,82 @@ public class DarkTerminalSession extends TerminalSession {
 
     @Override
     public void write(byte[] data, int offset, int count) {
-        if (!mIsRunning) return;
+        if (!mIsRunning || count <= 0) return;
         byte[] buf = new byte[count];
         System.arraycopy(data, offset, buf, 0, count);
-        if (mKeyboardListener != null) {
-            mKeyboardListener.onKeyboardInput(buf);
+        KeyboardInputListener listener = mKeyboardListener;
+        if (listener != null) {
+            listener.onKeyboardInput(buf);
         }
     }
 
     public void append(byte[] data, int len) {
-        if (!mIsRunning) return;
-        byte[] buf = new byte[len];
-        System.arraycopy(data, 0, buf, 0, len);
-
-        if (mEmulatorInitialized && mEmulator != null) {
-            mEmulator.append(buf, len);
-            notifyScreenUpdate();
-        } else {
-            synchronized (mPendingData) {
-                mPendingData.add(buf);
-                if (mPendingData.size() > 1000) {
-                    mPendingData.remove(0);
-                }
+        if (!mIsRunning || data == null || len <= 0) return;
+        byte[] buf = Arrays.copyOf(data, len);
+        boolean shouldSchedule;
+        synchronized (mPendingData) {
+            if (!mIsRunning) return;
+            mPendingData.addLast(buf);
+            mPendingBytes += len;
+            while (mPendingBytes > MAX_PENDING_BYTES && mPendingData.size() > 1) {
+                byte[] dropped = mPendingData.removeFirst();
+                mPendingBytes -= dropped.length;
             }
+            shouldSchedule = !mDrainScheduled;
+            if (shouldSchedule) {
+                mDrainScheduled = true;
+            }
+        }
+        if (shouldSchedule) {
+            mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT);
         }
     }
 
     public void append(byte[] data) {
+        if (data == null) return;
         append(data, data.length);
+    }
+
+    /**
+     * Drains queued SSH output into {@link TerminalEmulator} on the main thread.
+     * Processes up to {@link #MAX_BYTES_PER_DRAIN} per message turn and reschedules
+     * automatically if more bytes remain.
+     */
+    void drainPendingOnMain() {
+        if (!mIsRunning) return;
+        TerminalEmulator emulator = mEmulator;
+        if (emulator == null) {
+            synchronized (mPendingData) {
+                mDrainScheduled = false;
+            }
+            return;
+        }
+
+        List<byte[]> batch = new ArrayList<>();
+        int drainedBytes = 0;
+        boolean hasMore;
+        synchronized (mPendingData) {
+            while (!mPendingData.isEmpty() && (drainedBytes == 0 || drainedBytes + mPendingData.peekFirst().length <= MAX_BYTES_PER_DRAIN)) {
+                byte[] chunk = mPendingData.removeFirst();
+                mPendingBytes -= chunk.length;
+                drainedBytes += chunk.length;
+                batch.add(chunk);
+            }
+            hasMore = !mPendingData.isEmpty();
+            mDrainScheduled = hasMore;
+        }
+
+        if (!batch.isEmpty()) {
+            for (byte[] chunk : batch) {
+                if (!mIsRunning) return;
+                emulator.append(chunk, chunk.length);
+            }
+            mClient.onTextChanged(DarkTerminalSession.this);
+        }
+
+        if (hasMore && mIsRunning) {
+            mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT);
+        }
     }
 
     protected void notifyScreenUpdate() {
@@ -111,6 +165,12 @@ public class DarkTerminalSession extends TerminalSession {
 
     public void finish() {
         mIsRunning = false;
+        mMainThreadHandler.removeCallbacksAndMessages(null);
+        synchronized (mPendingData) {
+            mPendingData.clear();
+            mPendingBytes = 0;
+            mDrainScheduled = false;
+        }
     }
 
     @Override
@@ -122,7 +182,7 @@ public class DarkTerminalSession extends TerminalSession {
     public void reset() {
         if (mEmulator != null) {
             mEmulator.reset();
-            notifyScreenUpdate();
+            mClient.onTextChanged(DarkTerminalSession.this);
         }
     }
 
@@ -141,10 +201,14 @@ public class DarkTerminalSession extends TerminalSession {
     }
 
     class MainThreadHandler extends Handler {
+        MainThreadHandler(Looper looper) {
+            super(looper);
+        }
+
         @Override
         public void handleMessage(@NotNull Message msg) {
             if (msg.what == MSG_NEW_INPUT) {
-                mClient.onTextChanged(DarkTerminalSession.this);
+                drainPendingOnMain();
             }
         }
     }

@@ -42,4 +42,13 @@ abstract class AbsTransport(
     )
 
     abstract fun getNamespace(): String
+
+    /**
+     * Actively probes the remote peer over the existing SSH transport to distinguish
+     * a live connection from a half-open / blackholed TCP socket.
+     *
+     * Returns `true` if the server responded (or probing is unsupported by the server/transport),
+     * and `false` if the probe failed or timed out.
+     */
+    open suspend fun probeConnection(timeoutMs: Long = 10_000L): Boolean = isConnected()
 }

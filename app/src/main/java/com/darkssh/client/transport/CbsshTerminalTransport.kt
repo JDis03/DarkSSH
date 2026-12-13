@@ -15,15 +15,20 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.connectbot.sshlib.AuthResult
 import org.connectbot.sshlib.ConnectResult
+import org.connectbot.sshlib.PingResult
 import org.connectbot.sshlib.SshClient
 import org.connectbot.sshlib.SshClientConfig
 import org.connectbot.sshlib.SshSession
@@ -45,6 +50,10 @@ class CbsshTerminalTransport(
     companion object {
         private const val AUTH_TRIES = 20
         private const val SESSION_TIMEOUT_MS = 15_000L
+        private const val WRITE_TIMEOUT_MS = 15_000L
+        private const val PING_INTERVAL_MS = 25_000L
+        private const val PING_TIMEOUT_MS = 10_000L
+        private const val MAX_PING_FAILURES = 2
 
         const val HOST_KEY_CHANGED_MESSAGE =
             "⚠️ The server's host key changed. This can be a man-in-the-middle attack. " +
@@ -56,6 +65,7 @@ class CbsshTerminalTransport(
     // runBlocking {}, each blocking adapter remains a child of this lifecycle.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
+    private val setupComplete = AtomicBoolean(false)
     private val lifecycleLock = Any()
     @Volatile private var connection: SshClient? = null
     @Volatile private var session: SshSession? = null
@@ -117,9 +127,12 @@ class CbsshTerminalTransport(
                     is ConnectResult.ProtocolError -> throw IOException("Protocol error: ${result.message}", result.cause)
                 }
 
-                // Monitor cbssh disconnectedFlow for unexpected connection drop
+                // Monitor cbssh disconnectedFlow for unexpected connection drop after setup completes.
+                // Ignored while connect()/authenticate()/openSession() is still running so the real
+                // handshake/auth/session failure message is surfaced by connect()'s catch block.
                 scope.launch {
                     client.disconnectedFlow.collect { cause ->
+                        if (!setupComplete.get()) return@collect
                         synchronized(lifecycleLock) {
                             connected = false
                         }
@@ -170,10 +183,12 @@ class CbsshTerminalTransport(
                 synchronized(lifecycleLock) {
                     if (closed.get() || bridge.isClosed) throw CancellationException("Terminal closed")
                     connected = true
+                    setupComplete.set(true)
                     // Serialize publication with transport.close(). A concurrent
                     // bridge.close must finish resetting its state after this notification.
                     bridge.onConnected()
                 }
+                startPingWatchdog(client)
             }
         } catch (e: CancellationException) {
             close()
@@ -237,7 +252,109 @@ class CbsshTerminalTransport(
     override fun write(buffer: ByteArray) {
         val shell = session ?: throw IOException("SSH session is not open")
         // Never log input: individual writes can reconstruct typed secrets.
-        runBlocking(scope.coroutineContext) { shell.write(buffer) }
+        try {
+            runBlocking(scope.coroutineContext) {
+                withTimeout(WRITE_TIMEOUT_MS) {
+                    shell.write(buffer)
+                }
+            }
+        } catch (e: TimeoutCancellationException) {
+            throw IOException("SSH write timed out", e)
+        }
+    }
+
+    /**
+     * Active two-way liveness watchdog using OpenSSH's `ping@openssh.com` (`SSH_MSG_PING`).
+     * cbssh's built-in `keepAliveIntervalMs` sends one-way `SSH_MSG_IGNORE` only, which cannot
+     * detect half-open / blackholed TCP sockets. If the server does not support `ping@openssh.com`
+     * (`PingResult.NotSupported`), the watchdog exits quietly without false disconnects.
+     */
+    private fun startPingWatchdog(client: SshClient) {
+        scope.launch {
+            var consecutiveFailures = 0
+            while (isActive && !closed.get() && connected) {
+                delay(PING_INTERVAL_MS)
+                if (closed.get() || !connected) break
+                if (bridge.inGracePeriodFlow.value) {
+                    Timber.d("CbsshTerminalTransport: Ping skipped during network grace period")
+                    continue
+                }
+                val result =
+                    try {
+                        withTimeoutOrNull(PING_TIMEOUT_MS) { client.ping() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Timber.w(e, "CbsshTerminalTransport: Ping threw exception")
+                        PingResult.Failure(e)
+                    }
+
+                when (result) {
+                    is PingResult.Success -> {
+                        if (consecutiveFailures > 0) {
+                            val rttMs = result.elapsedNs / 1_000_000L
+                            Timber.d("CbsshTerminalTransport: Ping recovered (rtt=${rttMs}ms)")
+                        }
+                        consecutiveFailures = 0
+                    }
+
+                    PingResult.NotSupported -> {
+                        Timber.d("CbsshTerminalTransport: Server does not support ping@openssh.com — disabling active ping watchdog")
+                        break
+                    }
+
+                    PingResult.NotAuthenticated -> {
+                        if (!closed.get() && !bridge.isClosed) {
+                            Timber.w("CbsshTerminalTransport: Ping reported NotAuthenticated — disconnecting")
+                            connected = false
+                            bridge.dispatchDisconnect("Session disconnected", DisconnectReason.IO_ERROR)
+                            close()
+                        }
+                        break
+                    }
+
+                    is PingResult.Failure, null -> {
+                        consecutiveFailures++
+                        val detail =
+                            if (result is PingResult.Failure) {
+                                result.cause.message ?: result.cause.javaClass.simpleName
+                            } else {
+                                "timeout after ${PING_TIMEOUT_MS}ms"
+                            }
+                        Timber.w("CbsshTerminalTransport: Keepalive ping failed ($consecutiveFailures/$MAX_PING_FAILURES): $detail")
+                        if (consecutiveFailures >= MAX_PING_FAILURES && !closed.get() && !bridge.isClosed) {
+                            connected = false
+                            val reason =
+                                if (bridge.inGracePeriodFlow.value) {
+                                    DisconnectReason.NETWORK_LOST
+                                } else {
+                                    DisconnectReason.IO_ERROR
+                                }
+                            bridge.dispatchDisconnect("Connection timed out (server not responding)", reason)
+                            close()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun probeConnection(timeoutMs: Long): Boolean {
+        val client = connection ?: return false
+        if (closed.get() || !connected) return false
+        return try {
+            when (withTimeoutOrNull(timeoutMs) { client.ping() }) {
+                is PingResult.Success -> true
+                PingResult.NotSupported -> connected && !closed.get()
+                else -> false
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "CbsshTerminalTransport: probeConnection failed")
+            false
+        }
     }
 
     // cbssh's write already waits for transport backpressure; there is no buffered stdin.

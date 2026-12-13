@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -31,6 +32,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 class TerminalBridge(
     val host: Host,
@@ -133,6 +136,9 @@ class TerminalBridge(
     @Volatile
     private var _isClosed = false
     val isClosed: Boolean get() = _isClosed
+
+    /** Ensures dispatchDisconnect() fires at most once even under concurrent IO/monitor races. */
+    private val disconnectDispatched = AtomicBoolean(false)
 
     /** Called by Terminal composable to receive screen update notifications. */
     var onScreenUpdate: (() -> Unit)? = null
@@ -303,10 +309,38 @@ class TerminalBridge(
                             transport?.flush()
                         }
                     }
+                } catch (e: TimeoutCancellationException) {
+                    Timber.e(e, "TerminalBridge: Transport op timed out for ${host.nickname}")
+                    if (!_isClosed && !_isDisconnected.value) {
+                        val reason = if (inGracePeriod) DisconnectReason.NETWORK_LOST else DisconnectReason.IO_ERROR
+                        dispatchDisconnect("Connection timed out (write stalled)", reason)
+                    }
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: IOException) {
+                    Timber.e(e, "TerminalBridge: Transport IO error for ${host.nickname}: ${e.message}")
+                    if (!_isClosed && !_isDisconnected.value) {
+                        val reason = if (inGracePeriod) DisconnectReason.NETWORK_LOST else DisconnectReason.IO_ERROR
+                        dispatchDisconnect(e.message ?: "Connection lost", reason)
+                    }
+                    break
                 } catch (e: Exception) {
-                    android.util.Log.e("TerminalBridge", "❌ Transport op error: ${e.message}", e)
+                    Timber.e(e, "TerminalBridge: Transport op error for ${host.nickname}: ${e.message}")
                 }
             }
+        }
+    }
+
+    internal fun attachTransportForTest(
+        t: AbsTransport,
+        connected: Boolean = true,
+        startProcessor: Boolean = false,
+    ) {
+        transport = t
+        _isConnected.value = connected
+        if (startProcessor) {
+            startTransportProcessor()
         }
     }
 
@@ -407,6 +441,26 @@ class TerminalBridge(
                 ipAddresses = newNetworkInfo.ipAddresses,
                 networkId = newNetworkInfo.networkId,
             )
+            // Actively verify the underlying TCP/SSH session survived the interruption.
+            // Without a probe, a half-open socket after AP/router bounce leaves the terminal frozen.
+            val t = transport
+            if (t != null && _isConnected.value && !_isClosed && !_isDisconnected.value) {
+                bridgeScope.launch(Dispatchers.IO) {
+                    val alive =
+                        try {
+                            t.probeConnection(timeoutMs = 8_000L)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Timber.w(e, "TerminalBridge: Post-restore probe failed for ${host.nickname}")
+                            false
+                        }
+                    if (!alive && !_isClosed && !_isDisconnected.value) {
+                        Timber.w("TerminalBridge: Socket dead after network restore for ${host.nickname} — disconnecting")
+                        dispatchDisconnect("Connection lost after network interruption", DisconnectReason.NETWORK_LOST)
+                    }
+                }
+            }
         } else {
             Timber.w("TerminalBridge: Network restored but IP changed for ${host.nickname} (${oldState.ipAddresses} -> ${newNetworkInfo.ipAddresses}) - disconnecting")
             lastKnownNetworkState = null
@@ -435,10 +489,9 @@ class TerminalBridge(
                 reason
             }
 
-        // Guard: don't fire if close() was already called or already disconnected
-        // (e.g., user closed the tab while connecting, or connect() threw after
-        // already dispatching a disconnect).
-        if (_isClosed || _isDisconnected.value) {
+        // Atomic guard: don't fire if close() was already called or another thread
+        // (e.g. Relay EOF + cbssh disconnectedFlow simultaneously) already dispatched.
+        if (_isClosed || !disconnectDispatched.compareAndSet(false, true)) {
             Timber.d("dispatchDisconnect() ignored – bridge already closed or disconnected (${host.nickname})")
             return
         }
@@ -467,6 +520,7 @@ class TerminalBridge(
             return
         }
         _isClosed = true
+        disconnectDispatched.set(true)
         _disconnectReason.value = reason
 
         // Cancel network grace period
@@ -522,10 +576,13 @@ class TerminalBridge(
         val deferred = CompletableDeferred<PromptResponse>()
         pendingPrompt = deferred
         _promptRequest.value = PromptRequest.StringPrompt("Password:", false)
-        val result = withTimeoutOrNull(60_000L) { deferred.await() }
-        pendingPrompt = null
-        _promptRequest.value = null
-        return (result as? PromptResponse.StringResponse)?.value
+        return try {
+            val result = withTimeoutOrNull(60_000L) { deferred.await() }
+            (result as? PromptResponse.StringResponse)?.value
+        } finally {
+            pendingPrompt = null
+            _promptRequest.value = null
+        }
     }
 
     fun promptForPasswordBlocking(): String? =
@@ -546,10 +603,13 @@ class TerminalBridge(
         val deferred = CompletableDeferred<PromptResponse>()
         pendingPrompt = deferred
         _promptRequest.value = PromptRequest.StringPrompt(prompt, echo)
-        val result = withTimeoutOrNull(60_000L) { deferred.await() }
-        pendingPrompt = null
-        _promptRequest.value = null
-        return (result as? PromptResponse.StringResponse)?.value
+        return try {
+            val result = withTimeoutOrNull(60_000L) { deferred.await() }
+            (result as? PromptResponse.StringResponse)?.value
+        } finally {
+            pendingPrompt = null
+            _promptRequest.value = null
+        }
     }
 
     fun promptForInputBlocking(
@@ -575,12 +635,15 @@ class TerminalBridge(
         val deferred = CompletableDeferred<PromptResponse>()
         pendingPrompt = deferred
         _promptRequest.value = PromptRequest.HostKeyPrompt(hostname, port, fingerprints)
-        val result = withTimeoutOrNull(120_000L) { deferred.await() }
-        pendingPrompt = null
-        _promptRequest.value = null
-        val accepted = (result as? PromptResponse.BooleanResponse)?.value ?: false
-        Timber.d("TerminalBridge: Host key prompt result: $accepted (timeout: ${result == null})")
-        return accepted
+        return try {
+            val result = withTimeoutOrNull(120_000L) { deferred.await() }
+            val accepted = (result as? PromptResponse.BooleanResponse)?.value ?: false
+            Timber.d("TerminalBridge: Host key prompt result: $accepted (timeout: ${result == null})")
+            accepted
+        } finally {
+            pendingPrompt = null
+            _promptRequest.value = null
+        }
     }
 
     fun promptForHostKeyVerificationBlocking(

@@ -21,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.IOException
 import java.io.InputStream
@@ -469,11 +471,33 @@ class SSH(
 
     override fun getNamespace(): String = "ssh://${host.hostname}:${host.port}"
 
+    override suspend fun probeConnection(timeoutMs: Long): Boolean {
+        val conn = connection ?: return false
+        if (!connected) return false
+        return withContext(Dispatchers.IO) {
+            try {
+                withTimeoutOrNull(timeoutMs) {
+                    conn.ping()
+                    true
+                } ?: false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "$TAG: probeConnection ping failed")
+                false
+            }
+        }
+    }
+
     override fun connectionLost(reason: Throwable?) {
         connected = false
         sessionOpen = false
-        Timber.w(reason, "$TAG: SSH connection lost")
-        bridge.dispatchDisconnect(reason?.message ?: "Connection lost")
+        if (bridge.isClosed) return
+        val inGrace = bridge.inGracePeriodFlow.value
+        Timber.w(reason, "$TAG: SSH connection lost (inGrace=$inGrace)")
+        val disconnectReason = if (inGrace) DisconnectReason.NETWORK_LOST else DisconnectReason.IO_ERROR
+        val message = if (inGrace) "Network connection lost" else (reason?.message ?: "Connection lost")
+        bridge.dispatchDisconnect(message, disconnectReason)
     }
 
     override fun replyToChallenge(
