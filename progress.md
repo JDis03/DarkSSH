@@ -1,3 +1,23 @@
+## 2026-12-13 14:56 — ClientSSH
+**Summary**: refactor-002: movida la máquina de estados SessionState y toda la lógica de auto-reconexión fuera de ConsoleViewModel hacia TerminalBridge/TerminalService con generaciones de transporte y reutilización de DarkTerminalSession (conservando historial y fontSize). Reemplazados los tests de ViewModel por TerminalBridgeStateMachineTest, compilado e instalado en Xiaomi vía ADB.
+**Verified**: ./init.sh BUILD SUCCESSFUL (187 unit tests, 0 fallos, incluidos 6 tests de TerminalBridgeStateMachineTest); ./gradlew -PuseCbsshTerminal=true assembleDebug BUILD SUCCESSFUL; adb -s 127.0.0.1:15555 install -r Success; verificado en darkssh_20261213_145524.log del Xiaomi con sesión Arch-2 activa, fontSize preservado y 0 errores.
+**Completed**: none
+---
+## 2026-12-13 13:14 — ClientSSH
+**Summary**: feat-028: implementada auto-reconexión automática al volver la red (manejando el race SOCK_DESTROY de Android previo a onLost, cambio de IP Wi-Fi/datos y hasta 3 reintentos con backoff sin auto-reconectar ante exit manual/USER_REQUESTED/auth/host-key) y persistencia del tamaño de fuente del terminal en AppPreferences. Instalado en Xiaomi vía ADB y verificado.
+**Verified**: ./init.sh BUILD SUCCESSFUL (187 unit tests, 0 fallos, +6 tests nuevos en ConsoleViewModelAutoReconnectTest); ./gradlew -PuseCbsshTerminal=true assembleDebug BUILD SUCCESSFUL; adb -s 127.0.0.1:15555 install -r Success; verificado en darkssh_20261213_130822.log del Xiaomi con 4 sesiones activas y tamaño de fuente persistido (80x45, 16x32px) sin errores.
+**Completed**: none
+---
+## 2026-12-13 12:35 — ClientSSH
+**Summary**: bug-027: code review SSH y diagnóstico en logs reales del Xiaomi 25069PTEBG confirmaron crashes TerminalBuffer.setChar() por mutación de TerminalEmulator desde IO, doble dispatchDisconnect no atómico y keepalive unidireccional SSH_MSG_IGNORE. Implementados: cola Main-thread en DarkTerminalSession, watchdog ping bidireccional en CbsshTerminalTransport + probe post-restauración en TerminalBridge y SSH, write timeout 15s sin tragar IOException, dispatchDisconnect atómico, cleanup de prompts en finally y asignación de connectionJob. Instalado y verificado en dispositivo vía ADB.
+**Verified**: ./init.sh BUILD SUCCESSFUL (181 unit tests, 0 fallos, +6 tests nuevos); ./gradlew -PuseCbsshTerminal=true assembleDebug BUILD SUCCESSFUL; adb -s 127.0.0.1:15555 install -r Success; verificado en logcat/cache/logs del Xiaomi (PID 2656): TerminalEmulator corre en hilo Main (TID=2656), 8 zooms seguidos sin excepciones, 0 warnings/errores en darkssh_20261213_123230.log y sesión Arch-2 activa con ping@openssh.com.
+**Completed**: none
+---
+## 2026-12-08 09:09 — ClientSSH
+**Summary**: bug-026: reproducido en Xiaomi que la rotación recreaba MainActivity y MainScreen volvía a Hosts (selectedTab con remember) aunque las sesiones SSH seguían vivas. Fix: configChanges en MainActivity y rememberSaveable para el estado de navegación. Commit 928a267e. Falta confirmar en dispositivo desbloqueado.
+**Verified**: Repro previo con adb settings user_rotation + logs/screenshots (sesiones vivas, UI en Hosts); ./init.sh BUILD SUCCESSFUL con 175 unit tests y 0 fallos; assembleDebug -PuseCbsshTerminal=true instalado con adb install -r. La verificación de rotación después del fix NO se completó porque el teléfono estaba bloqueado (screencaps en negro).
+**Completed**: none
+---
 ## 2026-12-02 22:26 — ClientSSH
 **Summary**: Bloque B completado: migrados PubkeyUtils, GeneratePubkeyViewModel y PubkeyListViewModel de Trilead a cbssh 0.6.10 (SshKeys + SshSigning), con fallback Ed25519 RFC 8410 para Android API 24-32 y eliminada la opción DSA de GeneratePubkeyScreen; añadidos 6 unit tests en PubkeyUtilsTest. Ya no quedan imports de com.trilead fuera de SSH.kt y OsDetector(Connection). SSH.kt/Trilead intacto y por defecto.
 **Verified**: ./init.sh BUILD SUCCESSFUL (175 unit tests, 0 fallos; +6 en PubkeyUtilsTest), ./gradlew integrationTest BUILD SUCCESSFUL (25/25 Docker OpenSSH), ./gradlew -PuseCbsshTerminal=true assembleDebug, ./gradlew assembleDebug y ./gradlew assembleRelease (R8) BUILD SUCCESSFUL, grep com.trilead solo muestra SSH.kt y OsDetector.kt:46, git diff SSH.kt vacío.
@@ -127,27 +147,4 @@
 ## 2026-09-04 03:00 — ClientSSH
 **Summary**: Implementada feat-sftp-open-with: tocar un archivo remoto ahora lo descarga a una ruta UUID temporal por host y, al completar, abre el chooser Android mediante FileProvider + ACTION_VIEW. Download contextual conserva guardado permanente. Añadidos MIME para Markdown/texto, nombres seguros, eventos lifecycle/tab-aware, limpieza robusta al cancelar, poda de caché a 24h, compatibilidad API 24/25 y seis pruebas unitarias.
 **Verified**: Baseline ./init.sh exitoso; test específico SftpOpenFileUtilsTest exitoso; ./gradlew testDebugUnitTest exitoso; ./init.sh final BUILD SUCCESSFUL; git diff --check limpio; feature_list.json válido. lintDebug ejecutado y falla por 42 errores preexistentes, sin hallazgos nuevos atribuibles a esta feature.
-**Completed**: none
----
----
-## 2026-09-04 02:57 — ClientSSH
-**Summary**: Revisión read-only de los cuatro bloqueantes SFTP Open with tras cambios recientes; API24 resuelto, cancelación y lifecycle parciales, caché aún sin limpieza eventual garantizada.
-**Verified**: SftpOpenFileUtilsTest PASS; git diff --check PASS; lintDebug ejecutado y confirmó que ya no hay NewApi en createDownloadNotificationChannel, aunque falla por 42 errores preexistentes.
-**Completed**: none
----
----
-## 2026-09-04 02:51 — ClientSSH
-**Summary**: Revisión read-only de SFTP Open with: detectados problemas API 24-25, lifecycle/eventos y limpieza de caché/cancelación; sin modificar fuentes.
-**Verified**: Ejecutado :app:testDebugUnitTest --tests com.darkssh.client.util.SftpOpenFileUtilsTest (PASS) y git diff --check sobre archivos revisados (PASS).
-**Completed**: none
----
----
-## 2026-09-03 — SFTP Open with
-**Summary**: Implementada apertura de archivos remotos al estilo file manager. Un toque sobre un archivo lo descarga temporalmente a una ruta UUID única dentro de cacheDir/sftp-open/<hostId>, conserva nombre/extensión, muestra progreso y luego emite un evento one-shot. La UI usa un SftpViewModel separado por host y solo consume el evento con la pestaña activa y lifecycle RESUMED; después crea un content URI con FileProvider y lanza ACTION_VIEW dentro de Intent.createChooser("Open with"). Markdown usa text/markdown; texto/código y formatos estándar reciben MIME por extensión. La acción contextual Download sigue guardando permanentemente en Downloads. Archivos parciales se eliminan incluso bajo cancelación, el cancel tardío no puede abrir el archivo y la caché exitosa mayor a 24h se poda.
-**Verified**: 6 tests de SftpOpenFileUtils; testDebugUnitTest BUILD SUCCESSFUL; ./init.sh BUILD SUCCESSFUL; git diff --check y feature_list.json válidos. lintDebug ejecutado tras corregir API 24/25: sigue bloqueado por 42 errores preexistentes, sin hallazgos nuevos atribuibles a esta feature.
-**Completed**: feat-sftp-open-with; pendiente smoke test en dispositivo con una app Markdown instalada.
----
-## 2026-09-03 04:04 — ClientSSH
-**Summary**: Usuario confirmó en dispositivo que el fix real de ConsoleKeyBar funcionó: el viewport del terminal ahora reserva los 44dp de la barra propia cuando el teclado del sistema está cerrado, por lo que la última fila/prompt ya no queda oculta. TODO de validación visual completado.
-**Verified**: Confirmación directa del usuario en dispositivo; validación automatizada previa: compileDebugKotlin, testDebugUnitTest e init.sh exitosos.
 **Completed**: none
