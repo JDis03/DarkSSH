@@ -196,9 +196,9 @@ fun TabbedMainScreen(
                         TabType.SSH_TERMINAL -> {
                             ConsoleScreen(
                                 hostId = tab.hostId,
-                                onBack = { 
-                                    // Close tab when user clicks "Close" in disconnect overlay
-                                    tabManager.closeTab(tab.id)
+                                onBack = {
+                                    // Properly tear down bridge and remove tab when user clicks "Close"
+                                    closeTab(tab.id, tabs, terminalService, coroutineScope, tabManager)
                                 },
                                 terminalService = terminalService,
                                 inTab = true,

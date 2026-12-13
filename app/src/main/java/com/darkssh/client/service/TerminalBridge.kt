@@ -2,9 +2,7 @@ package com.darkssh.client.service
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.graphics.Typeface
 import android.net.Network
-import androidx.compose.ui.graphics.Color
 import com.darkssh.client.data.entity.Host
 import com.darkssh.client.data.model.OsType
 import com.darkssh.client.data.repository.KnownHostRepository
@@ -13,9 +11,10 @@ import com.darkssh.client.terminal.DarkTerminalSession
 import com.darkssh.client.terminal.emulator.TerminalEmulator
 import com.darkssh.client.terminal.emulator.TerminalSessionClient
 import com.darkssh.client.transport.AbsTransport
-import com.darkssh.client.transport.SSH
 import com.darkssh.client.transport.CbsshTerminalTransport
+import com.darkssh.client.transport.SSH
 import com.darkssh.client.transport.TerminalTransportFactory
+import com.darkssh.client.util.AppPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -28,12 +27,13 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class TerminalBridge(
     val host: Host,
@@ -43,7 +43,29 @@ class TerminalBridge(
     private val clipboardManager: ClipboardManager,
     val tabId: String? = null,
     initialFontSize: Float = 14f,
+    private val transportFactory: (Host, TerminalBridge, TerminalService, KnownHostRepository) -> AbsTransport = { h, b, s, r ->
+        TerminalTransportFactory.create(h, b, s, r)
+    },
 ) : TerminalSessionClient {
+    companion object {
+        /** Android SOCK_DESTROY kills TCP sockets ~50-200ms before ConnectivityManager.onLost(). */
+        internal const val NETWORK_LOSS_CORRELATION_MS = 5_000L
+        internal const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
+        private val RECONNECT_BACKOFF_MS = longArrayOf(750L, 2_000L, 4_000L)
+
+        internal fun isPermanentConnectError(message: String?): Boolean {
+            if (message.isNullOrBlank()) return false
+            val lower = message.lowercase()
+            return lower.contains("host key") ||
+                lower.contains("authentication failed") ||
+                lower.contains("authentication cancelled") ||
+                lower.contains("authentication prompt cancelled") ||
+                lower.contains("connection cancelled") ||
+                lower.contains("algorithm mismatch") ||
+                lower.contains("dsa keys are deprecated")
+        }
+    }
+
     private val _fontSize = MutableStateFlow(initialFontSize.coerceIn(8f, 36f))
     val fontSize: StateFlow<Float> = _fontSize
 
@@ -55,7 +77,7 @@ class TerminalBridge(
         lastFontResizeTime = now
         val newSize = (_fontSize.value + 2f).coerceAtMost(36f)
         _fontSize.value = newSize
-        runCatching { com.darkssh.client.util.AppPreferences.setTerminalFontSize(terminalService, newSize) }
+        runCatching { AppPreferences.setTerminalFontSize(terminalService, newSize) }
         com.darkssh.client.util.DebugLogger.UI
             .volumeZoom("UP", newSize)
     }
@@ -66,7 +88,7 @@ class TerminalBridge(
         lastFontResizeTime = now
         val newSize = (_fontSize.value - 2f).coerceAtLeast(8f)
         _fontSize.value = newSize
-        runCatching { com.darkssh.client.util.AppPreferences.setTerminalFontSize(terminalService, newSize) }
+        runCatching { AppPreferences.setTerminalFontSize(terminalService, newSize) }
         com.darkssh.client.util.DebugLogger.UI
             .volumeZoom("DOWN", newSize)
     }
@@ -120,6 +142,9 @@ class TerminalBridge(
     var rows: Int = 24
         private set
 
+    private val _sessionState = MutableStateFlow<SessionState>(SessionState.Connecting)
+    val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
+
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected
 
@@ -129,30 +154,50 @@ class TerminalBridge(
     private val _disconnectReason = MutableStateFlow<DisconnectReason?>(null)
     val disconnectReason: StateFlow<DisconnectReason?> = _disconnectReason
 
+    private val _disconnectMessage = MutableStateFlow<String?>(null)
+    val disconnectMessage: StateFlow<String?> = _disconnectMessage
+
     private val _osType = MutableStateFlow(OsType.UNKNOWN)
     val osType: StateFlow<OsType> = _osType
 
     /**
-     * Set to true the moment close() is called.
-     * Relay, SSH and dispatchDisconnect all check this to prevent
-     * double-close / double-onBridgeDisconnected (which caused the crash
-     * when closing a tab while the SSH connection was still in progress).
+     * Set to true the moment close() is called permanently (tab closed / service destroyed).
+     * Never set during reconnects so the bridge and its DarkTerminalSession stay alive.
      */
     @Volatile
     private var _isClosed = false
     val isClosed: Boolean get() = _isClosed
 
-    /** Ensures dispatchDisconnect() fires at most once even under concurrent IO/monitor races. */
-    private val disconnectDispatched = AtomicBoolean(false)
+    /**
+     * Monotonic transport attempt counter. [activeAttemptGen] equals the current attempt's ID
+     * while active and is atomically cleared to 0 on disconnect/teardown, preventing both
+     * duplicate disconnect dispatches and stale callbacks from aborted transport attempts.
+     */
+    private val transportGen = AtomicInteger(1)
+    private val activeAttemptGen = AtomicInteger(1)
+
+    @Volatile
+    private var hasConnectedOnce = false
+
+    @Volatile
+    private var lastDisconnectedAtMs = 0L
+
+    @Volatile
+    private var activeAttemptNetworkId: String? = null
+
+    @Volatile
+    private var failedOnNetworkId: String? = null
+
+    @Volatile
+    private var autoReconnectAttempt = 0
+
+    internal var reconnectDelayOverrideMs: Long? = null
 
     /** Called by Terminal composable to receive screen update notifications. */
     var onScreenUpdate: (() -> Unit)? = null
 
     private val _promptRequest = MutableStateFlow<PromptRequest?>(null)
     val promptRequest: StateFlow<PromptRequest?> = _promptRequest
-
-    private val _disconnectMessage = MutableStateFlow<String?>(null)
-    val disconnectMessage: StateFlow<String?> = _disconnectMessage
 
     data class NetworkState(
         val ipAddresses: Set<String>,
@@ -165,6 +210,9 @@ class TerminalBridge(
     private var inGracePeriod = false
 
     private var networkGracePeriodJob: Job? = null
+    private var connectJob: Job? = null
+    private var transportProcessorJob: Job? = null
+    private var autoReconnectJob: Job? = null
 
     private val _inGracePeriodFlow = MutableStateFlow(false)
     val inGracePeriodFlow: StateFlow<Boolean> = _inGracePeriodFlow
@@ -175,7 +223,50 @@ class TerminalBridge(
     private var relay: Relay? = null
     private var pendingPrompt: CompletableDeferred<PromptResponse>? = null
 
+    private fun transitionTo(newState: SessionState) {
+        _sessionState.value = newState
+        when (newState) {
+            is SessionState.Connected -> {
+                _isConnected.value = true
+                _isDisconnected.value = false
+                _disconnectMessage.value = null
+                _disconnectReason.value = null
+            }
+
+            is SessionState.Disconnected -> {
+                _disconnectMessage.value = newState.message
+                _disconnectReason.value = newState.reason
+                _isConnected.value = false
+                _isDisconnected.value = true
+            }
+
+            is SessionState.Connecting,
+            is SessionState.WaitingForNetwork,
+            is SessionState.Reconnecting,
+            -> {
+                _isConnected.value = false
+                _isDisconnected.value = false
+                _disconnectMessage.value = null
+                _disconnectReason.value = null
+            }
+        }
+    }
+
+    /** True while this bridge is actively using or waiting to restore a network connection. */
+    fun needsActiveLocks(): Boolean =
+        !_isClosed &&
+            when (_sessionState.value) {
+                is SessionState.Connecting,
+                is SessionState.Connected,
+                is SessionState.Reconnecting,
+                is SessionState.WaitingForNetwork,
+                -> true
+
+                is SessionState.Disconnected -> false
+            }
+
     fun createTerminalEmulator() {
+        if (darkTerminalSession != null) return
         try {
             Timber.d("Creating DarkTerminalSession")
 
@@ -211,23 +302,11 @@ class TerminalBridge(
     }
 
     fun startConnection() {
+        if (_isClosed) return
         bridgeScope.launch(Dispatchers.Main) {
             try {
                 createTerminalEmulator()
-                Timber.d("DarkTerminalSession created successfully")
-
-                bridgeScope.launch(Dispatchers.IO) {
-                    try {
-                        val ssh = TerminalTransportFactory.create(host, this@TerminalBridge, terminalService, knownHostRepository)
-                        transport = ssh
-                        ssh.connect()
-                    } catch (e: CancellationException) {
-                        Timber.d("Connection cancelled for ${host.hostname}")
-                    } catch (e: Exception) {
-                        Timber.e(e, "Failed to connect to ${host.hostname}")
-                        dispatchDisconnect(e.message ?: "Connection failed")
-                    }
-                }
+                launchTransportAttempt(isReconnect = false, attempt = 0, targetNetworkId = currentNetworkId())
             } catch (e: Exception) {
                 Timber.e(e, "Failed to create DarkTerminalSession")
                 dispatchDisconnect("Failed to initialize terminal")
@@ -235,39 +314,137 @@ class TerminalBridge(
         }
     }
 
+    /**
+     * Reconnects this bridge in-place, preserving [darkTerminalSession] (terminal buffer,
+     * scrollback, and [fontSize]). Safe to call from Disconnected, WaitingForNetwork, or Reconnecting.
+     */
+    fun reconnect() {
+        if (_isClosed) return
+        Timber.i("TerminalBridge: Manual reconnect requested for ${host.nickname} (tabId=$tabId)")
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        autoReconnectAttempt = 0
+        failedOnNetworkId = null
+        runCatching { terminalService.onBridgeReconnecting(this) }
+
+        bridgeScope.launch(Dispatchers.Main) {
+            try {
+                createTerminalEmulator()
+                launchTransportAttempt(isReconnect = false, attempt = 0, targetNetworkId = currentNetworkId())
+            } catch (e: Exception) {
+                Timber.e(e, "Failed to initialize terminal on reconnect")
+                dispatchDisconnect("Failed to initialize terminal")
+            }
+        }
+    }
+
+    private fun launchTransportAttempt(
+        isReconnect: Boolean,
+        attempt: Int,
+        targetNetworkId: String?,
+    ) {
+        if (_isClosed) return
+        teardownCurrentTransport()
+        val gen = transportGen.incrementAndGet()
+        activeAttemptGen.set(gen)
+        activeAttemptNetworkId = targetNetworkId ?: currentNetworkId()
+
+        transitionTo(
+            if (isReconnect) {
+                SessionState.Reconnecting(attempt, MAX_AUTO_RECONNECT_ATTEMPTS)
+            } else {
+                SessionState.Connecting
+            },
+        )
+        runCatching { terminalService.onBridgeReconnecting(this) }
+
+        connectJob =
+            bridgeScope.launch(Dispatchers.IO) {
+                try {
+                    val ssh = transportFactory(host, this@TerminalBridge, terminalService, knownHostRepository)
+                    if (_isClosed || activeAttemptGen.get() != gen) {
+                        ssh.close()
+                        return@launch
+                    }
+                    transport = ssh
+                    ssh.connect()
+                } catch (e: CancellationException) {
+                    Timber.d("Connection attempt $gen cancelled for ${host.hostname}")
+                } catch (e: Exception) {
+                    Timber.e(e, "Failed to connect to ${host.hostname} (attempt gen=$gen)")
+                    if (activeAttemptGen.get() == gen) {
+                        dispatchDisconnect(e.message ?: "Connection failed")
+                    }
+                }
+            }
+    }
+
+    private fun teardownCurrentTransport() {
+        activeAttemptGen.set(0)
+        networkGracePeriodJob?.cancel()
+        networkGracePeriodJob = null
+        inGracePeriod = false
+        _inGracePeriodFlow.value = false
+        _networkStatusMessage.value = null
+
+        connectJob?.cancel()
+        connectJob = null
+
+        transportProcessorJob?.cancel()
+        transportProcessorJob = null
+
+        relay?.stop()
+        relay = null
+
+        // Discard unsent keystrokes queued against the dead socket
+        while (transportOperations.tryReceive().isSuccess) {
+            // drain
+        }
+
+        val oldTransport = transport
+        transport = null
+        oldTransport?.close()
+
+        cancelPendingPrompt()
+    }
+
     fun onConnected() {
+        if (_isClosed) return
         android.util.Log.d("TerminalBridge", "🟢 onConnected() called, transport=${transport?.javaClass?.simpleName}")
-        _isConnected.value = true
-        _isDisconnected.value = false
-        captureNetworkState(terminalService.connectivityMonitor.getCurrentNetworkInfo())
+        hasConnectedOnce = true
+        autoReconnectAttempt = 0
+        failedOnNetworkId = null
+        captureNetworkState(runCatching { terminalService.connectivityMonitor.getCurrentNetworkInfo() }.getOrNull())
+        activeAttemptNetworkId = lastKnownNetworkState?.networkId
+        transitionTo(SessionState.Connected)
+        runCatching { terminalService.onBridgeConnected(this) }
+
         try {
             val t = transport
             if (t != null) {
                 android.util.Log.d("TerminalBridge", "🟢 Creating relay...")
+                relay?.stop()
                 relay = Relay(t, this)
                 relay?.start()
                 android.util.Log.d("TerminalBridge", "🟢 Relay started")
                 startTransportProcessor()
 
                 // Detect OS in background only when not already known.
-                // If we have a cached osType (from a previous connection persisted
-                // in Tab.osType), skip the 5-second detection script entirely.
                 if ((t is SSH || t is CbsshTerminalTransport) && _osType.value == OsType.UNKNOWN) {
                     bridgeScope.launch(Dispatchers.IO) {
-                        val detectedOs = when (t) {
-                            is SSH -> t.getConnection()?.let { OsDetector.detectOs(it) }
-                            is CbsshTerminalTransport -> t.getConnection()?.let { OsDetector.detectOs(it) }
-                            else -> null
-                        } ?: return@launch
+                        val detectedOs =
+                            when (t) {
+                                is SSH -> t.getConnection()?.let { OsDetector.detectOs(it) }
+                                is CbsshTerminalTransport -> t.getConnection()?.let { OsDetector.detectOs(it) }
+                                else -> null
+                            } ?: return@launch
 
-                        // Bridge may have been closed during the 5s detection window
                         if (_isClosed) return@launch
 
                         if (detectedOs != OsType.UNKNOWN) {
                             _osType.value = detectedOs
                             Timber.d("Detected OS: ${detectedOs.displayName}")
 
-                            // Persist detected OS for future connections (skip if unchanged)
                             tabId?.let { id ->
                                 try {
                                     val tab = tabRepository.getTabById(id)
@@ -295,55 +472,63 @@ class TerminalBridge(
     }
 
     private fun startTransportProcessor() {
-        bridgeScope.launch(Dispatchers.IO) {
-            for (operation in transportOperations) {
-                try {
-                    when (operation) {
-                        is TransportOperation.WriteData -> {
-                            val bytes = operation.data
-                            val t = transport ?: continue
-                            t.write(bytes)
-                            t.flush()
-                        }
+        transportProcessorJob?.cancel()
+        transportProcessorJob =
+            bridgeScope.launch(Dispatchers.IO) {
+                for (operation in transportOperations) {
+                    try {
+                        when (operation) {
+                            is TransportOperation.WriteData -> {
+                                val bytes = operation.data
+                                val t = transport ?: continue
+                                t.write(bytes)
+                                t.flush()
+                            }
 
-                        is TransportOperation.SetDimensions -> {
-                            transport?.setDimensions(operation.cols, operation.rows, operation.width, operation.height)
-                        }
+                            is TransportOperation.SetDimensions -> {
+                                transport?.setDimensions(operation.cols, operation.rows, operation.width, operation.height)
+                            }
 
-                        is TransportOperation.Flush -> {
-                            transport?.flush()
+                            is TransportOperation.Flush -> {
+                                transport?.flush()
+                            }
                         }
+                    } catch (e: TimeoutCancellationException) {
+                        Timber.e(e, "TerminalBridge: Transport op timed out for ${host.nickname}")
+                        if (!_isClosed && !_isDisconnected.value) {
+                            val reason = if (inGracePeriod) DisconnectReason.NETWORK_LOST else DisconnectReason.IO_ERROR
+                            dispatchDisconnect("Connection timed out (write stalled)", reason)
+                        }
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IOException) {
+                        Timber.e(e, "TerminalBridge: Transport IO error for ${host.nickname}: ${e.message}")
+                        if (!_isClosed && !_isDisconnected.value) {
+                            val reason = if (inGracePeriod) DisconnectReason.NETWORK_LOST else DisconnectReason.IO_ERROR
+                            dispatchDisconnect(e.message ?: "Connection lost", reason)
+                        }
+                        break
+                    } catch (e: Exception) {
+                        Timber.e(e, "TerminalBridge: Transport op error for ${host.nickname}: ${e.message}")
                     }
-                } catch (e: TimeoutCancellationException) {
-                    Timber.e(e, "TerminalBridge: Transport op timed out for ${host.nickname}")
-                    if (!_isClosed && !_isDisconnected.value) {
-                        val reason = if (inGracePeriod) DisconnectReason.NETWORK_LOST else DisconnectReason.IO_ERROR
-                        dispatchDisconnect("Connection timed out (write stalled)", reason)
-                    }
-                    break
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: IOException) {
-                    Timber.e(e, "TerminalBridge: Transport IO error for ${host.nickname}: ${e.message}")
-                    if (!_isClosed && !_isDisconnected.value) {
-                        val reason = if (inGracePeriod) DisconnectReason.NETWORK_LOST else DisconnectReason.IO_ERROR
-                        dispatchDisconnect(e.message ?: "Connection lost", reason)
-                    }
-                    break
-                } catch (e: Exception) {
-                    Timber.e(e, "TerminalBridge: Transport op error for ${host.nickname}: ${e.message}")
                 }
             }
-        }
     }
 
     internal fun attachTransportForTest(
         t: AbsTransport,
         connected: Boolean = true,
         startProcessor: Boolean = false,
+        markHasConnectedOnce: Boolean = false,
     ) {
         transport = t
-        _isConnected.value = connected
+        val gen = transportGen.incrementAndGet()
+        activeAttemptGen.set(gen)
+        if (connected) {
+            if (markHasConnectedOnce) hasConnectedOnce = true
+            transitionTo(SessionState.Connected)
+        }
         if (startProcessor) {
             startTransportProcessor()
         }
@@ -359,23 +544,92 @@ class TerminalBridge(
 
     fun captureNetworkState(networkInfo: ConnectivityMonitor.NetworkInfo?) {
         if (networkInfo != null) {
-            lastKnownNetworkState = NetworkState(
-                ipAddresses = networkInfo.ipAddresses,
-                networkId = networkInfo.networkId,
-            )
+            lastKnownNetworkState =
+                NetworkState(
+                    ipAddresses = networkInfo.ipAddresses,
+                    networkId = networkInfo.networkId,
+                )
             Timber.d("TerminalBridge: Captured network state for ${host.nickname}: netId=${networkInfo.networkId}, IPs=${networkInfo.ipAddresses}")
         }
     }
 
-    fun onNetworkLost(network: Network, lostIpAddresses: Set<String>) {
-        if (_isClosed || _isDisconnected.value) return
-        val state = lastKnownNetworkState ?: return
+    private fun currentNetworkId(): String? =
+        runCatching { terminalService.connectivityMonitor.getCurrentNetworkInfo()?.networkId }.getOrNull()
 
-        val isAffected = if (state.ipAddresses.isNotEmpty() && lostIpAddresses.isNotEmpty()) {
-            state.ipAddresses.intersect(lostIpAddresses).isNotEmpty()
-        } else {
-            state.networkId == network.toString()
+    private fun isNetworkCurrentlyAvailable(): Boolean {
+        val flow = runCatching { terminalService.isNetworkAvailable }.getOrNull()
+        if (flow != null) return flow.value
+        val netInfo = runCatching { terminalService.connectivityMonitor.getCurrentNetworkInfo() }.getOrNull()
+        return netInfo?.isConnected ?: true
+    }
+
+    fun onNetworkLost(
+        network: Network,
+        lostIpAddresses: Set<String>,
+    ) {
+        if (_isClosed) return
+        val currentState = _sessionState.value
+
+        when (currentState) {
+            is SessionState.Disconnected -> {
+                // Android's netd SOCK_DESTROY kills wlan0 sockets ~66ms BEFORE onLost() fires.
+                // Promote a freshly correlated EOF/IO_ERROR disconnect into WaitingForNetwork
+                // so the session recovers automatically once connectivity returns.
+                if (hasConnectedOnce &&
+                    currentState.reason != DisconnectReason.USER_REQUESTED &&
+                    currentState.reason != DisconnectReason.AUTH_FAIL &&
+                    !isPermanentConnectError(currentState.message)
+                ) {
+                    val deltaMs = System.currentTimeMillis() - lastDisconnectedAtMs
+                    val correlated =
+                        deltaMs in 0L..NETWORK_LOSS_CORRELATION_MS ||
+                            currentState.reason == DisconnectReason.NETWORK_LOST ||
+                            currentState.reason == DisconnectReason.IO_ERROR
+                    if (correlated) {
+                        Timber.i(
+                            "TerminalBridge: Correlated disconnect (reason=${currentState.reason}, delta=${deltaMs}ms) with network loss $network — waiting for network (${host.nickname})",
+                        )
+                        enterWaitingForNetwork()
+                    }
+                }
+                return
+            }
+
+            is SessionState.Reconnecting -> {
+                val networkUp = isNetworkCurrentlyAvailable()
+                if (!networkUp || activeAttemptNetworkId == network.toString()) {
+                    Timber.i("TerminalBridge: Lost network $network during reconnect for ${host.nickname} — waiting for network")
+                    teardownCurrentTransport()
+                    enterWaitingForNetwork()
+                }
+                return
+            }
+
+            is SessionState.WaitingForNetwork -> return
+
+            is SessionState.Connecting -> {
+                if (lastKnownNetworkState == null) {
+                    if (hasConnectedOnce && !isNetworkCurrentlyAvailable()) {
+                        teardownCurrentTransport()
+                        enterWaitingForNetwork()
+                    }
+                    return
+                }
+                // Fall through to grace-period logic if network state was captured (preserves existing behavior)
+            }
+
+            is SessionState.Connected -> {
+                // Fall through to grace-period logic below
+            }
         }
+
+        val state = lastKnownNetworkState ?: return
+        val isAffected =
+            if (state.ipAddresses.isNotEmpty() && lostIpAddresses.isNotEmpty()) {
+                state.ipAddresses.intersect(lostIpAddresses).isNotEmpty()
+            } else {
+                state.networkId == network.toString()
+            }
 
         if (!isAffected) {
             Timber.d("TerminalBridge: Network $network lost but bridge for ${host.nickname} not affected")
@@ -393,10 +647,11 @@ class TerminalBridge(
             Timber.i(
                 "TerminalBridge: Network $network lost but active network ${activeInfo.networkId} shares IP for ${host.nickname} — continuing seamlessly",
             )
-            lastKnownNetworkState = NetworkState(
-                ipAddresses = activeInfo.ipAddresses,
-                networkId = activeInfo.networkId,
-            )
+            lastKnownNetworkState =
+                NetworkState(
+                    ipAddresses = activeInfo.ipAddresses,
+                    networkId = activeInfo.networkId,
+                )
             return
         }
 
@@ -406,71 +661,128 @@ class TerminalBridge(
         _networkStatusMessage.value = "Network connection interrupted. Reconnecting..."
         Timber.w("TerminalBridge: Bridge for ${host.nickname} entered network grace period (30s)")
 
-        networkGracePeriodJob = bridgeScope.launch {
-            delay(30_000L) // 30 seconds grace period
-            inGracePeriod = false
-            _inGracePeriodFlow.value = false
-            _networkStatusMessage.value = null
-            lastKnownNetworkState = null
-            Timber.e("TerminalBridge: Network grace period expired for ${host.nickname}")
-            dispatchDisconnect("Network lost (grace period expired)", DisconnectReason.NETWORK_LOST)
-        }
+        networkGracePeriodJob =
+            bridgeScope.launch {
+                delay(30_000L) // 30 seconds grace period
+                inGracePeriod = false
+                _inGracePeriodFlow.value = false
+                _networkStatusMessage.value = null
+                lastKnownNetworkState = null
+                Timber.e("TerminalBridge: Network grace period expired for ${host.nickname}")
+                dispatchDisconnect("Network lost (grace period expired)", DisconnectReason.NETWORK_LOST)
+            }
     }
 
     fun onNetworkRestored(newNetworkInfo: ConnectivityMonitor.NetworkInfo) {
-        if (!inGracePeriod) return
+        if (_isClosed) return
         if (newNetworkInfo.ipAddresses.isEmpty()) {
             Timber.d("TerminalBridge: Network restored for ${host.nickname} without IPs yet — waiting for link properties")
             return
         }
 
-        networkGracePeriodJob?.cancel()
-        inGracePeriod = false
-        _inGracePeriodFlow.value = false
+        val newNetId = newNetworkInfo.networkId
 
-        val oldState = lastKnownNetworkState
-        if (oldState == null || oldState.ipAddresses.isEmpty()) {
-            lastKnownNetworkState = NetworkState(
-                ipAddresses = newNetworkInfo.ipAddresses,
-                networkId = newNetworkInfo.networkId,
-            )
-            _networkStatusMessage.value = null
+        // 1. Active connection in grace period: check IP match + active liveness probe
+        if (inGracePeriod) {
+            networkGracePeriodJob?.cancel()
+            networkGracePeriodJob = null
+            inGracePeriod = false
+            _inGracePeriodFlow.value = false
+
+            val oldState = lastKnownNetworkState
+            if (oldState == null || oldState.ipAddresses.isEmpty()) {
+                lastKnownNetworkState =
+                    NetworkState(
+                        ipAddresses = newNetworkInfo.ipAddresses,
+                        networkId = newNetId,
+                    )
+                _networkStatusMessage.value = null
+                return
+            }
+
+            val ipMatches = oldState.ipAddresses.intersect(newNetworkInfo.ipAddresses).isNotEmpty()
+            if (ipMatches) {
+                Timber.i("TerminalBridge: Network restored with same IP for ${host.nickname} - verifying socket")
+                _networkStatusMessage.value = null
+                lastKnownNetworkState =
+                    NetworkState(
+                        ipAddresses = newNetworkInfo.ipAddresses,
+                        networkId = newNetId,
+                    )
+                val t = transport
+                if (t != null && _isConnected.value && !_isClosed && !_isDisconnected.value) {
+                    bridgeScope.launch(Dispatchers.IO) {
+                        val alive =
+                            try {
+                                t.probeConnection(timeoutMs = 8_000L)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Timber.w(e, "TerminalBridge: Post-restore probe failed for ${host.nickname}")
+                                false
+                            }
+                        if (!alive && !_isClosed && _sessionState.value is SessionState.Connected) {
+                            Timber.w("TerminalBridge: Socket dead after network restore for ${host.nickname} — reconnecting")
+                            dispatchDisconnect("Connection lost after network interruption", DisconnectReason.NETWORK_LOST)
+                        }
+                    }
+                }
+            } else {
+                Timber.w(
+                    "TerminalBridge: Network restored with changed IP for ${host.nickname} (${oldState.ipAddresses} -> ${newNetworkInfo.ipAddresses})",
+                )
+                lastKnownNetworkState = null
+                _networkStatusMessage.value = null
+                dispatchDisconnect("Network changed (IP changed)", DisconnectReason.NETWORK_LOST, preferredNetworkId = newNetId)
+            }
             return
         }
 
-        val ipMatches = oldState.ipAddresses.intersect(newNetworkInfo.ipAddresses).isNotEmpty()
-        if (ipMatches) {
-            Timber.i("TerminalBridge: Network restored with same IP for ${host.nickname} - resuming connection")
-            _networkStatusMessage.value = null
-            lastKnownNetworkState = NetworkState(
-                ipAddresses = newNetworkInfo.ipAddresses,
-                networkId = newNetworkInfo.networkId,
-            )
-            // Actively verify the underlying TCP/SSH session survived the interruption.
-            // Without a probe, a half-open socket after AP/router bounce leaves the terminal frozen.
-            val t = transport
-            if (t != null && _isConnected.value && !_isClosed && !_isDisconnected.value) {
-                bridgeScope.launch(Dispatchers.IO) {
-                    val alive =
-                        try {
-                            t.probeConnection(timeoutMs = 8_000L)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Timber.w(e, "TerminalBridge: Post-restore probe failed for ${host.nickname}")
-                            false
-                        }
-                    if (!alive && !_isClosed && !_isDisconnected.value) {
-                        Timber.w("TerminalBridge: Socket dead after network restore for ${host.nickname} — disconnecting")
-                        dispatchDisconnect("Connection lost after network interruption", DisconnectReason.NETWORK_LOST)
-                    }
+        // 2. Auto-reconnect state transitions when a network comes up
+        when (_sessionState.value) {
+            is SessionState.WaitingForNetwork -> {
+                Timber.i("TerminalBridge: Network restored ($newNetId) while waiting — auto-reconnecting ${host.nickname}")
+                failedOnNetworkId = null
+                scheduleAutoReconnect(attempt = 1, targetNetworkId = newNetId)
+            }
+
+            is SessionState.Reconnecting -> {
+                // If an attempt is currently hanging on an old network (e.g. 4G for a LAN host)
+                // and a different network (e.g. Wi-Fi) just arrived, abort and retry immediately!
+                if (activeAttemptNetworkId != newNetId) {
+                    Timber.i(
+                        "TerminalBridge: New network $newNetId arrived while reconnecting on $activeAttemptNetworkId — restarting immediately (${host.nickname})",
+                    )
+                    teardownCurrentTransport()
+                    failedOnNetworkId = null
+                    scheduleAutoReconnect(attempt = 1, targetNetworkId = newNetId)
                 }
             }
-        } else {
-            Timber.w("TerminalBridge: Network restored but IP changed for ${host.nickname} (${oldState.ipAddresses} -> ${newNetworkInfo.ipAddresses}) - disconnecting")
-            lastKnownNetworkState = null
-            _networkStatusMessage.value = null
-            dispatchDisconnect("Network changed (IP changed)", DisconnectReason.NETWORK_LOST)
+
+            is SessionState.Connecting -> {
+                if (hasConnectedOnce && activeAttemptNetworkId != null && activeAttemptNetworkId != newNetId) {
+                    Timber.i(
+                        "TerminalBridge: New network $newNetId arrived while connect stalled on $activeAttemptNetworkId — restarting (${host.nickname})",
+                    )
+                    teardownCurrentTransport()
+                    failedOnNetworkId = null
+                    scheduleAutoReconnect(attempt = 1, targetNetworkId = newNetId)
+                }
+            }
+
+            is SessionState.Disconnected -> {
+                // If retries were previously exhausted on another network (e.g. 4G couldn't reach LAN IP),
+                // automatically try again once a different network (e.g. Wi-Fi) arrives.
+                if (hasConnectedOnce && failedOnNetworkId != null && failedOnNetworkId != newNetId) {
+                    Timber.i(
+                        "TerminalBridge: New network $newNetId arrived after retries failed on $failedOnNetworkId — auto-reconnecting ${host.nickname}",
+                    )
+                    failedOnNetworkId = null
+                    scheduleAutoReconnect(attempt = 1, targetNetworkId = newNetId)
+                }
+            }
+
+            is SessionState.Connected -> Unit
         }
     }
 
@@ -478,14 +790,28 @@ class TerminalBridge(
         message: String? = null,
         reason: DisconnectReason = DisconnectReason.UNKNOWN,
     ) {
+        dispatchDisconnect(message, reason, preferredNetworkId = null)
+    }
+
+    private fun dispatchDisconnect(
+        message: String?,
+        reason: DisconnectReason,
+        preferredNetworkId: String?,
+    ) {
+        if (_isClosed) {
+            Timber.d("dispatchDisconnect() ignored – bridge already closed (${host.nickname})")
+            return
+        }
+
         val wasInGracePeriod = inGracePeriod
-        // Cancel grace period job
-        networkGracePeriodJob?.cancel()
-        networkGracePeriodJob = null
-        inGracePeriod = false
-        _inGracePeriodFlow.value = false
-        _networkStatusMessage.value = null
-        lastKnownNetworkState = null
+        val previousState = _sessionState.value
+
+        // Atomically claim the current transport attempt generation so concurrent callers
+        // (e.g. Relay EOF + cbssh disconnectedFlow) or aborted attempts fire at most once.
+        if (activeAttemptGen.getAndSet(0) == 0) {
+            Timber.d("dispatchDisconnect() ignored – no active attempt (${host.nickname}, state=$previousState)")
+            return
+        }
 
         val effectiveReason =
             if (wasInGracePeriod && reason == DisconnectReason.UNKNOWN) {
@@ -494,39 +820,140 @@ class TerminalBridge(
                 reason
             }
 
-        // Atomic guard: don't fire if close() was already called or another thread
-        // (e.g. Relay EOF + cbssh disconnectedFlow simultaneously) already dispatched.
-        if (_isClosed || !disconnectDispatched.compareAndSet(false, true)) {
-            Timber.d("dispatchDisconnect() ignored – bridge already closed or disconnected (${host.nickname})")
+        val attemptNetId = activeAttemptNetworkId
+        lastKnownNetworkState = null
+        teardownCurrentTransport()
+        lastDisconnectedAtMs = System.currentTimeMillis()
+
+        // Permanent or non-recoverable disconnects go straight to Disconnected
+        if (effectiveReason == DisconnectReason.USER_REQUESTED ||
+            effectiveReason == DisconnectReason.AUTH_FAIL ||
+            isPermanentConnectError(message) ||
+            !hasConnectedOnce
+        ) {
+            failedOnNetworkId = null
+            transitionTo(SessionState.Disconnected(message, effectiveReason))
+            Timber.w("Disconnected from ${host.nickname}: $message (reason: $effectiveReason)")
+            terminalService.onBridgeDisconnected(this, effectiveReason)
             return
         }
-        _disconnectMessage.value = message
-        _disconnectReason.value = effectiveReason
-        _isConnected.value = false
-        _isDisconnected.value = true
 
-        // Stop relay
-        relay?.stop()
-        relay = null
+        val networkUp = isNetworkCurrentlyAvailable()
 
-        // Cancel pending prompts
-        cancelPendingPrompt()
+        // Previously in Reconnecting: retry transient failures up to MAX_AUTO_RECONNECT_ATTEMPTS
+        if (previousState is SessionState.Reconnecting) {
+            if (!networkUp) {
+                enterWaitingForNetwork()
+            } else if (autoReconnectAttempt < MAX_AUTO_RECONNECT_ATTEMPTS) {
+                scheduleAutoReconnect(attempt = autoReconnectAttempt + 1, targetNetworkId = preferredNetworkId)
+            } else {
+                Timber.w(
+                    "TerminalBridge: Auto-reconnect exhausted $MAX_AUTO_RECONNECT_ATTEMPTS attempts on net=$attemptNetId for ${host.nickname}; will retry if another network arrives",
+                )
+                failedOnNetworkId = attemptNetId
+                autoReconnectAttempt = 0
+                transitionTo(SessionState.Disconnected(message, effectiveReason))
+                terminalService.onBridgeDisconnected(this, effectiveReason)
+            }
+            return
+        }
 
-        Timber.w("Disconnected from ${host.nickname}: $message (reason: $effectiveReason)")
-        terminalService.onBridgeDisconnected(this, effectiveReason)
+        // Active session dropped — decide whether to auto-reconnect or wait for network
+        when (effectiveReason) {
+            DisconnectReason.NETWORK_LOST -> {
+                if (networkUp) {
+                    scheduleAutoReconnect(attempt = 1, targetNetworkId = preferredNetworkId)
+                } else {
+                    enterWaitingForNetwork()
+                }
+            }
+
+            DisconnectReason.IO_ERROR -> {
+                if (!networkUp) {
+                    enterWaitingForNetwork()
+                } else if (host.stayConnected) {
+                    scheduleAutoReconnect(attempt = 1, targetNetworkId = preferredNetworkId)
+                } else {
+                    // May still be promoted to WaitingForNetwork if onNetworkLost arrives within 5s (SOCK_DESTROY race)
+                    transitionTo(SessionState.Disconnected(message, effectiveReason))
+                    Timber.w("Disconnected from ${host.nickname}: $message (reason: $effectiveReason)")
+                    terminalService.onBridgeDisconnected(this, effectiveReason)
+                }
+            }
+
+            DisconnectReason.REMOTE_EOF -> {
+                if (!networkUp) {
+                    enterWaitingForNetwork()
+                } else {
+                    // Could be intentional shell `exit` OR SOCK_DESTROY 66ms before onNetworkLost.
+                    // Stay Disconnected unless onNetworkLost correlates it within NETWORK_LOSS_CORRELATION_MS.
+                    transitionTo(SessionState.Disconnected(message, effectiveReason))
+                    Timber.w("Disconnected from ${host.nickname}: $message (reason: $effectiveReason)")
+                    terminalService.onBridgeDisconnected(this, effectiveReason)
+                }
+            }
+
+            else -> {
+                transitionTo(SessionState.Disconnected(message, effectiveReason))
+                Timber.w("Disconnected from ${host.nickname}: $message (reason: $effectiveReason)")
+                terminalService.onBridgeDisconnected(this, effectiveReason)
+            }
+        }
+    }
+
+    private fun enterWaitingForNetwork() {
+        if (_isClosed) return
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        autoReconnectAttempt = 0
+        activeAttemptNetworkId = null
+        failedOnNetworkId = null
+        transitionTo(SessionState.WaitingForNetwork())
+        runCatching { terminalService.onBridgeReconnecting(this) }
+    }
+
+    private fun scheduleAutoReconnect(
+        attempt: Int,
+        targetNetworkId: String? = null,
+    ) {
+        if (_isClosed) return
+        autoReconnectJob?.cancel()
+        autoReconnectAttempt = attempt
+        val chosenNetId = targetNetworkId ?: currentNetworkId() ?: activeAttemptNetworkId
+        activeAttemptNetworkId = chosenNetId
+        transitionTo(SessionState.Reconnecting(attempt, MAX_AUTO_RECONNECT_ATTEMPTS))
+        runCatching { terminalService.onBridgeReconnecting(this) }
+
+        val delayMs =
+            reconnectDelayOverrideMs
+                ?: RECONNECT_BACKOFF_MS.getOrElse(attempt - 1) { RECONNECT_BACKOFF_MS.last() }
+
+        autoReconnectJob =
+            bridgeScope.launch(Dispatchers.Main) {
+                delay(delayMs)
+                if (_isClosed) return@launch
+                if (!isNetworkCurrentlyAvailable()) {
+                    enterWaitingForNetwork()
+                    return@launch
+                }
+                val liveNetId = currentNetworkId() ?: chosenNetId
+                Timber.i(
+                    "TerminalBridge: Auto-reconnecting ${host.nickname} (attempt $attempt/$MAX_AUTO_RECONNECT_ATTEMPTS, net=$liveNetId)",
+                )
+                createTerminalEmulator()
+                launchTransportAttempt(isReconnect = true, attempt = attempt, targetNetworkId = liveNetId)
+            }
     }
 
     fun close(reason: DisconnectReason = DisconnectReason.USER_REQUESTED) {
-        // Idempotent: safe to call multiple times (Relay, SSH.connect and
-        // dispatchDisconnect can all try to close concurrently when the user
-        // closes a tab while connecting).
         if (_isClosed) {
             Timber.d("close() ignored – bridge already closed (${host.nickname})")
             return
         }
         _isClosed = true
-        disconnectDispatched.set(true)
-        _disconnectReason.value = reason
+        activeAttemptGen.set(0)
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
 
         // Cancel network grace period
         networkGracePeriodJob?.cancel()
@@ -557,8 +984,7 @@ class TerminalBridge(
         cancelPendingPrompt()
 
         // Update state
-        _isConnected.value = false
-        _isDisconnected.value = true
+        transitionTo(SessionState.Disconnected(_disconnectMessage.value, reason))
     }
 
     fun setDimensions(
@@ -592,7 +1018,6 @@ class TerminalBridge(
 
     fun promptForPasswordBlocking(): String? =
         try {
-            // Use Main.immediate to avoid blocking Main dispatcher unnecessarily
             runBlocking(Dispatchers.Main.immediate) {
                 promptForPassword()
             }
@@ -622,7 +1047,6 @@ class TerminalBridge(
         echo: Boolean,
     ): String? =
         try {
-            // Use Main.immediate to avoid blocking Main dispatcher unnecessarily
             runBlocking(Dispatchers.Main.immediate) {
                 promptForInput(prompt, echo)
             }
@@ -657,7 +1081,6 @@ class TerminalBridge(
         fingerprints: String,
     ): Boolean =
         try {
-            // Use Main.immediate to avoid blocking Main dispatcher unnecessarily
             runBlocking(Dispatchers.Main.immediate) {
                 promptForHostKeyVerification(hostname, port, fingerprints)
             }
@@ -702,9 +1125,6 @@ class TerminalBridge(
     }
 
     override fun onPasteTextFromClipboard(session: com.darkssh.client.terminal.emulator.TerminalSession?) {
-        // Triggered by the long-press context menu "Paste" item
-        // (TextSelectionCursorController -> TerminalSession.onPasteTextFromClipboard()).
-        // This used to be a no-op stub, so long-press paste silently did nothing.
         val clip = clipboardManager.primaryClip
         if (clip == null || clip.itemCount == 0) {
             Timber.d("Paste from clipboard requested but clipboard is empty")
@@ -717,8 +1137,6 @@ class TerminalBridge(
         }
         val preview = if (text.length > 50) text.take(50) + "..." else text
         Timber.d("Paste from clipboard: ${text.length} chars ($preview)")
-        // Goes through TerminalEmulator#paste() so bracketed paste mode (DECSET 2004)
-        // wraps it correctly, same as the IME/mouse paste paths.
         terminalEmulator?.paste(text)
     }
 
@@ -740,13 +1158,9 @@ class TerminalBridge(
         cellWidthPixels: Int,
         cellHeightPixels: Int,
     ) {
-        // Update PTY dimensions when terminal size changes (e.g., font zoom)
-        // NOTE: Don't call setDimensions() here - it would cause infinite loop
-        // The emulator already resized, just notify SSH transport
         Timber.d("Terminal size changed for [${host.nickname}|${tabId ?: "no-tab"}]: ${columns}x$rows (${cellWidthPixels}x${cellHeightPixels}px)")
         this.columns = columns
         this.rows = rows
-        // Only send to SSH transport, don't update emulator (already done)
         transportOperations.trySend(TransportOperation.SetDimensions(columns, rows, cellWidthPixels, cellHeightPixels))
     }
 
@@ -757,9 +1171,7 @@ class TerminalBridge(
         // No shell PID for SSH sessions
     }
 
-    override fun getTerminalCursorStyle(): Int? {
-        return null // Use default cursor style
-    }
+    override fun getTerminalCursorStyle(): Int? = null
 
     override fun logError(
         tag: String,

@@ -27,12 +27,9 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
@@ -93,12 +90,6 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
 
     private val _isNetworkAvailable = MutableStateFlow(true)
     val isNetworkAvailable: StateFlow<Boolean> = _isNetworkAvailable.asStateFlow()
-
-    private val _networkLostEvents = MutableSharedFlow<Long>(extraBufferCapacity = 8)
-    val networkLostEvents: SharedFlow<Long> = _networkLostEvents.asSharedFlow()
-
-    private val _networkRestoredEvents = MutableSharedFlow<ConnectivityMonitor.NetworkInfo>(extraBufferCapacity = 8)
-    val networkRestoredEvents: SharedFlow<ConnectivityMonitor.NetworkInfo> = _networkRestoredEvents.asSharedFlow()
 
     private val sftpClients = ConcurrentHashMap<Long, ISftpClient>()
 
@@ -256,12 +247,11 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
 
     override fun onConnectivityLost(network: Network, lostIpAddresses: Set<String>) {
         Timber.d("TerminalService: Network lost ($network) with ${lostIpAddresses.size} IPs - notifying bridges")
+        val stillConnected = runCatching { connectivityMonitor.getCurrentNetworkInfo()?.isConnected == true }.getOrDefault(false)
+        _isNetworkAvailable.value = stillConnected
         _bridges.value.forEach { bridge ->
             bridge.onNetworkLost(network, lostIpAddresses)
         }
-        val stillConnected = runCatching { connectivityMonitor.getCurrentNetworkInfo()?.isConnected == true }.getOrDefault(false)
-        _isNetworkAvailable.value = stillConnected
-        _networkLostEvents.tryEmit(System.currentTimeMillis())
     }
 
     override fun onConnectivityRestored(networkInfo: ConnectivityMonitor.NetworkInfo) {
@@ -269,9 +259,6 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
         _isNetworkAvailable.value = networkInfo.isConnected
         _bridges.value.forEach { bridge ->
             bridge.onNetworkRestored(networkInfo)
-        }
-        if (networkInfo.isConnected && networkInfo.ipAddresses.isNotEmpty()) {
-            _networkRestoredEvents.tryEmit(networkInfo)
         }
     }
 
@@ -326,15 +313,30 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
         _activeBridge.value = bridge
     }
 
-    fun onBridgeDisconnected(
-        bridge: TerminalBridge,
-        reason: DisconnectReason,
-    ) {
-        // This can be called from the IO thread (Relay / SSH exception handlers).
-        // Service operations (stopForeground, stopSelf) and StateFlow mutations must
-        // happen on the main thread – dispatch via serviceScope to serialize them.
+    fun onBridgeConnected(bridge: TerminalBridge) {
         serviceScope.launch(Dispatchers.Main) {
-            // bridge.close() is idempotent – safe if already called from closeTab()
+            if (bridge !in _bridges.value) return@launch
+            acquireConnectionLocks()
+            updateForegroundNotification()
+        }
+    }
+
+    fun onBridgeReconnecting(bridge: TerminalBridge) {
+        serviceScope.launch(Dispatchers.Main) {
+            if (bridge !in _bridges.value) return@launch
+            acquireConnectionLocks()
+            updateForegroundNotification()
+        }
+    }
+
+    /**
+     * Permanently closes and removes [bridge] (used when closing a tab or tapping Disconnect).
+     */
+    fun closeBridge(
+        bridge: TerminalBridge,
+        reason: DisconnectReason = DisconnectReason.USER_REQUESTED,
+    ) {
+        serviceScope.launch(Dispatchers.Main) {
             bridge.close(reason)
 
             val currentBridges = _bridges.value.toMutableList()
@@ -350,10 +352,42 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             } else {
-                val notification = createConnectionNotification(currentBridges.first().host)
-                getSystemService(NotificationManager::class.java)
-                    ?.notify(NOTIFICATION_ID, notification)
+                updateForegroundNotification()
+                if (currentBridges.none { it.needsActiveLocks() }) {
+                    releaseConnectionLocks()
+                }
             }
+        }
+    }
+
+    fun onBridgeDisconnected(
+        bridge: TerminalBridge,
+        reason: DisconnectReason,
+    ) {
+        // Explicit user close/disconnect tears down and removes the bridge permanently.
+        if (reason == DisconnectReason.USER_REQUESTED) {
+            closeBridge(bridge, reason)
+            return
+        }
+
+        // Non-user disconnects keep the bridge in _bridges so:
+        // (1) ConnectivityMonitor callbacks still reach it (e.g. SOCK_DESTROY 66ms before onLost,
+        //     or Wi-Fi returning after 4G exhausted retries),
+        // (2) Reconnecting in-place preserves the DarkTerminalSession buffer and font size.
+        serviceScope.launch(Dispatchers.Main) {
+            if (_bridges.value.none { it.needsActiveLocks() }) {
+                releaseConnectionLocks()
+            }
+            updateForegroundNotification()
+        }
+    }
+
+    private fun updateForegroundNotification() {
+        val bridges = _bridges.value
+        val active = bridges.firstOrNull { it.needsActiveLocks() } ?: bridges.firstOrNull() ?: return
+        val notification = createConnectionNotification(active.host)
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
         }
     }
 

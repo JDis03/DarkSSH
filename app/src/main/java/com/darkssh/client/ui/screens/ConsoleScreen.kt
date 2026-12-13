@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import com.darkssh.client.service.PromptRequest
 import com.darkssh.client.service.PromptResponse
+import com.darkssh.client.service.SessionState
 import com.darkssh.client.service.TerminalBridge
 import com.darkssh.client.service.TerminalService
 import com.darkssh.client.ui.components.Terminal
@@ -86,13 +87,7 @@ fun ConsoleScreen(
     val defaultFontSize = remember { AppPreferences.getTerminalFontSize(context) }
     val bridge by viewModel.bridge.collectAsState()
     val host by viewModel.host.collectAsState()
-    val isDisconnected by viewModel.isDisconnected.collectAsState()
-    val disconnectMessage by viewModel.disconnectMessage.collectAsState()
-    val disconnectReason by viewModel.disconnectReason.collectAsState()
-    val isWaitingForNetwork by viewModel.isWaitingForNetwork.collectAsState()
-    val isAutoReconnecting by viewModel.isAutoReconnecting.collectAsState()
-    val reconnectStatusMessage by viewModel.reconnectStatusMessage.collectAsState()
-    val isConnected by bridge?.isConnected?.collectAsState() ?: remember { mutableStateOf(false) }
+    val sessionState by viewModel.sessionState.collectAsState()
     val currentPrompt by bridge?.promptRequest?.collectAsState()
         ?: remember { mutableStateOf(null) }
     val fontSize by bridge?.fontSize?.collectAsState() ?: remember { mutableStateOf(defaultFontSize) }
@@ -250,44 +245,67 @@ fun ConsoleScreen(
                 .windowInsetsPadding(WindowInsets.imeAnimationTarget),
         ) {
             val currentBridge = bridge
-            if (currentBridge != null && isConnected && currentBridge.darkTerminalSession != null) {
-                Terminal(
-                    terminalSession = currentBridge.darkTerminalSession!!,
-                    terminalBridge = currentBridge,
-                    // ConsoleKeyBar is aligned over this Box, so reserve its exact height in
-                    // the AndroidView viewport. Without this padding TerminalView still used
-                    // the full screen height and its last row/prompt was hidden behind the
-                    // compact key bar when the software keyboard was dismissed.
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(bottom = if (!imeVisible) consoleKeyBarHeight else 0.dp),
-                    showSoftKeyboard = showSoftwareKeyboard,
-                    focusTrigger = focusTrigger,
-                    forceShowKeyboardTrigger = forceShowKeyboardTrigger,
-                    fontSize = fontSize,
-                    typeface = terminalTypeface,
-                    isActive = isActive, // Control focus based on tab visibility
-                    onPinchZoom = { direction ->
-                        // direction > 0 = zoom in, < 0 = zoom out
-                        if (direction > 0) currentBridge.increaseFontSize()
-                        else currentBridge.decreaseFontSize()
-                    },
-                )
-            } else if (isWaitingForNetwork || isAutoReconnecting) {
-                ReconnectingOverlay(
-                    status = reconnectStatusMessage ?: "Reconnecting...",
-                    onReconnectNow = { viewModel.reconnect() },
-                    onClose = onBack,
-                )
-            } else if (isDisconnected && disconnectReason != com.darkssh.client.service.DisconnectReason.USER_REQUESTED) {
-                // Only show reconnect overlay if disconnect was NOT user-requested
-                DisconnectedOverlay(
-                    message = disconnectMessage ?: "Disconnected",
-                    onReconnect = { viewModel.reconnect() },
-                    onClose = onBack,
-                )
-            } else {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            when (val state = sessionState) {
+                SessionState.Connected -> {
+                    if (currentBridge != null && currentBridge.darkTerminalSession != null) {
+                        Terminal(
+                            terminalSession = currentBridge.darkTerminalSession!!,
+                            terminalBridge = currentBridge,
+                            // ConsoleKeyBar is aligned over this Box, so reserve its exact height in
+                            // the AndroidView viewport. Without this padding TerminalView still used
+                            // the full screen height and its last row/prompt was hidden behind the
+                            // compact key bar when the software keyboard was dismissed.
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = if (!imeVisible) consoleKeyBarHeight else 0.dp),
+                            showSoftKeyboard = showSoftwareKeyboard,
+                            focusTrigger = focusTrigger,
+                            forceShowKeyboardTrigger = forceShowKeyboardTrigger,
+                            fontSize = fontSize,
+                            typeface = terminalTypeface,
+                            isActive = isActive, // Control focus based on tab visibility
+                            onPinchZoom = { direction ->
+                                // direction > 0 = zoom in, < 0 = zoom out
+                                if (direction > 0) currentBridge.increaseFontSize()
+                                else currentBridge.decreaseFontSize()
+                            },
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+
+                is SessionState.WaitingForNetwork -> {
+                    ReconnectingOverlay(
+                        status = state.message,
+                        onReconnectNow = { viewModel.reconnect() },
+                        onClose = onBack,
+                    )
+                }
+
+                is SessionState.Reconnecting -> {
+                    ReconnectingOverlay(
+                        status = state.message,
+                        onReconnectNow = { viewModel.reconnect() },
+                        onClose = onBack,
+                    )
+                }
+
+                is SessionState.Disconnected -> {
+                    if (state.reason != com.darkssh.client.service.DisconnectReason.USER_REQUESTED) {
+                        DisconnectedOverlay(
+                            message = state.message ?: "Disconnected",
+                            onReconnect = { viewModel.reconnect() },
+                            onClose = onBack,
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+
+                SessionState.Connecting -> {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
             }
 
             networkStatusMessage?.let { statusMsg ->
