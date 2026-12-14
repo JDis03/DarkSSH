@@ -1,3 +1,13 @@
+## 2026-12-14 00:27 — ClientSSH
+**Summary**: Re-revisado PR #1 tras el fix e7e0c9f5 (cierre de transportes fuera del hilo principal y verificación de directorio en moveFile), publicada aprobación en GitHub, marcado ready y fusionado con rebase en contrib/cbssh-sftp (HEAD 2e7f8af6). Pendiente decisión de UX del prompt en auto-reconnect y prueba en dispositivo.
+**Verified**: Sobre e7e0c9f5 en worktree: ./gradlew testDebugUnitTest 208 tests 0 fallos; ./gradlew integrationTest SftpClient2DockerIntegrationTest+SshTerminalDockerIntegrationTest 25/25 contra OpenSSH Docker; ./gradlew assembleRelease (R8) BUILD SUCCESSFUL. gh pr merge con --match-head-commit e7e0c9f5; git diff e7e0c9f5 2e7f8af6 vacío (árbol idéntico). Sin prueba en dispositivo.
+**Completed**: none
+---
+## 2026-12-13 22:47 — ClientSSH
+**Summary**: Revisión del PR #1 de JDis03/DarkSSH (claude/project-thread-3uxg10 -> contrib/cbssh-sftp, 5 commits): SFTP move/short reads/quoting/upload refusals y rediseño de reconexión con DisconnectReason tipado y eventos en el hilo principal. Encontrado riesgo de ANR: SSH.close() de Trilead ahora se ejecuta en Main y puede bloquear en channelSendLock. Resto aprobable con observaciones.
+**Verified**: En worktree .codenomad/worktrees/pr1-review (b7fcc7d7): ./gradlew testDebugUnitTest EXIT=0, 208 tests 0 fallos; ./gradlew integrationTest SftpClient2DockerIntegrationTest (10/10) y SshTerminalDockerIntegrationTest (15/15) contra OpenSSH en Docker. Bytecode de sshlib-2.2.47 inspeccionado con javap (closeChannel/sendData monitorenter channelSendLock); SessionExit.Status de cbssh 0.6.10 confirmado data class con javap. No probado en dispositivo.
+**Completed**: none
+---
 ## 2026-12-13 14:56 — ClientSSH
 **Summary**: refactor-002: movida la máquina de estados SessionState y toda la lógica de auto-reconexión fuera de ConsoleViewModel hacia TerminalBridge/TerminalService con generaciones de transporte y reutilización de DarkTerminalSession (conservando historial y fontSize). Reemplazados los tests de ViewModel por TerminalBridgeStateMachineTest, compilado e instalado en Xiaomi vía ADB.
 **Verified**: ./init.sh BUILD SUCCESSFUL (187 unit tests, 0 fallos, incluidos 6 tests de TerminalBridgeStateMachineTest); ./gradlew -PuseCbsshTerminal=true assembleDebug BUILD SUCCESSFUL; adb -s 127.0.0.1:15555 install -r Success; verificado en darkssh_20261213_145524.log del Xiaomi con sesión Arch-2 activa, fontSize preservado y 0 errores.
@@ -138,13 +148,3 @@
 **Summary**: Implementado el envío explícito de Ctrl+0 hasta Ctrl+9 mediante CSI-u antes de la conversión ASCII heredada del terminal. La fila numérica y keypad ahora producen ESC[48;5u hasta ESC[57;5u, conservando Ctrl como modificador en lugar de colapsar a caracteres ASCII, NUL o Escape. Ctrl con Shift/Alt y teclas no numéricas mantienen su comportamiento heredado.
 **Verified**: KeyHandlerControlDigitTest verifica los diez dígitos de fila, tres teclas keypad y casos que deben permanecer sin manejar; test específico BUILD SUCCESSFUL; ./init.sh final BUILD SUCCESSFUL; git diff --check y feature_list.json válidos.
 **Completed**: feat-terminal-ctrl-digits; pendiente smoke test con la TUI remota.
----
-## 2026-09-21 16:50 — ClientSSH
-**Summary**: Investigado Ctrl+1/Ctrl+2/Ctrl+3 en la consola SSH sin modificar código. MainActivity no los consume y el bridge/SSH entrega bytes intactos; el límite es la semántica ASCII heredada del TerminalView de Termux: Ctrl+1 se colapsa a '1', Ctrl+2 es NUL y Ctrl+3 es ESC. Para atajos distinguibles de TUIs modernas hay que acordar e implementar un protocolo extendido opt-in por host.
-**Verified**: ./init.sh BUILD SUCCESSFUL antes de investigar. Lectura y traza verificadas en MainActivity.kt, TerminalView.java, KeyHandler.java, TerminalSession.java, TerminalBridge.kt y SSH.kt; no se modificaron archivos de código.
-**Completed**: none
----
-## 2026-09-04 03:00 — ClientSSH
-**Summary**: Implementada feat-sftp-open-with: tocar un archivo remoto ahora lo descarga a una ruta UUID temporal por host y, al completar, abre el chooser Android mediante FileProvider + ACTION_VIEW. Download contextual conserva guardado permanente. Añadidos MIME para Markdown/texto, nombres seguros, eventos lifecycle/tab-aware, limpieza robusta al cancelar, poda de caché a 24h, compatibilidad API 24/25 y seis pruebas unitarias.
-**Verified**: Baseline ./init.sh exitoso; test específico SftpOpenFileUtilsTest exitoso; ./gradlew testDebugUnitTest exitoso; ./init.sh final BUILD SUCCESSFUL; git diff --check limpio; feature_list.json válido. lintDebug ejecutado y falla por 42 errores preexistentes, sin hallazgos nuevos atribuibles a esta feature.
-**Completed**: none
