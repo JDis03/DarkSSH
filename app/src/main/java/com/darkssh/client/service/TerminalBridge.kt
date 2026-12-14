@@ -51,6 +51,17 @@ class TerminalBridge(
         /** Android SOCK_DESTROY kills TCP sockets ~50-200ms before ConnectivityManager.onLost(). */
         internal const val NETWORK_LOSS_CORRELATION_MS = 5_000L
         internal const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
+
+        /**
+         * How long a bridge in [SessionState.WaitingForNetwork] keeps the service's wake lock and
+         * Wi-Fi lock. After that it keeps waiting (a returning network still reconnects it, and
+         * the reconnect takes the locks again), but it no longer keeps the phone awake.
+         */
+        internal const val WAITING_FOR_NETWORK_LOCK_LIMIT_MS = 5 * 60_000L
+
+        /** True when a disconnect [deltaMs] ago was caused by the network loss reported now. */
+        internal fun isCorrelatedNetworkLoss(deltaMs: Long): Boolean = deltaMs in 0L..NETWORK_LOSS_CORRELATION_MS
+
         private val RECONNECT_BACKOFF_MS = longArrayOf(750L, 2_000L, 4_000L)
 
         internal fun isPermanentConnectError(message: String?): Boolean {
@@ -193,6 +204,16 @@ class TerminalBridge(
 
     internal var reconnectDelayOverrideMs: Long? = null
 
+    /** Test hook for [WAITING_FOR_NETWORK_LOCK_LIMIT_MS]. */
+    internal var waitingForNetworkLockLimitOverrideMs: Long? = null
+
+    /** Releases the connection locks once WaitingForNetwork has lasted too long. */
+    private var waitingLockLimitJob: Job? = null
+
+    /** Set when the current WaitingForNetwork stretch has passed its lock limit. */
+    @Volatile
+    private var waitingLocksExpired = false
+
     /** Called by Terminal composable to receive screen update notifications. */
     var onScreenUpdate: (() -> Unit)? = null
 
@@ -224,6 +245,11 @@ class TerminalBridge(
     private var pendingPrompt: CompletableDeferred<PromptResponse>? = null
 
     private fun transitionTo(newState: SessionState) {
+        // Every state change ends the current WaitingForNetwork stretch, if any;
+        // enterWaitingForNetwork starts a fresh limit after this call.
+        waitingLockLimitJob?.cancel()
+        waitingLockLimitJob = null
+        waitingLocksExpired = false
         _sessionState.value = newState
         when (newState) {
             is SessionState.Connected -> {
@@ -259,8 +285,11 @@ class TerminalBridge(
                 is SessionState.Connecting,
                 is SessionState.Connected,
                 is SessionState.Reconnecting,
-                is SessionState.WaitingForNetwork,
                 -> true
+
+                // Waiting is cheap to keep but costly to keep awake: hold the locks only for
+                // the first WAITING_FOR_NETWORK_LOCK_LIMIT_MS, then let the phone sleep.
+                is SessionState.WaitingForNetwork -> !waitingLocksExpired
 
                 is SessionState.Disconnected -> false
             }
@@ -581,10 +610,12 @@ class TerminalBridge(
                     !isPermanentConnectError(currentState.message)
                 ) {
                     val deltaMs = System.currentTimeMillis() - lastDisconnectedAtMs
-                    val correlated =
-                        deltaMs in 0L..NETWORK_LOSS_CORRELATION_MS ||
-                            currentState.reason == DisconnectReason.NETWORK_LOST ||
-                            currentState.reason == DisconnectReason.IO_ERROR
+                    // Only the disconnect that this network loss just caused counts. An older
+                    // IO_ERROR/NETWORK_LOST disconnect (minutes or hours ago, e.g. on a host
+                    // without stayConnected that the user left Disconnected) must not come back
+                    // to life on the next unrelated Wi-Fi drop. Retries exhausted on one network
+                    // are still retried by onNetworkRestored when another network arrives.
+                    val correlated = isCorrelatedNetworkLoss(deltaMs)
                     if (correlated) {
                         Timber.i(
                             "TerminalBridge: Correlated disconnect (reason=${currentState.reason}, delta=${deltaMs}ms) with network loss $network — waiting for network (${host.nickname})",
@@ -910,6 +941,18 @@ class TerminalBridge(
         failedOnNetworkId = null
         transitionTo(SessionState.WaitingForNetwork())
         runCatching { terminalService.onBridgeReconnecting(this) }
+
+        val limitMs = waitingForNetworkLockLimitOverrideMs ?: WAITING_FOR_NETWORK_LOCK_LIMIT_MS
+        waitingLockLimitJob =
+            bridgeScope.launch(Dispatchers.Main) {
+                delay(limitMs)
+                if (_isClosed || _sessionState.value !is SessionState.WaitingForNetwork) return@launch
+                waitingLocksExpired = true
+                Timber.i(
+                    "TerminalBridge: Still waiting for network after ${limitMs}ms for ${host.nickname} — releasing connection locks",
+                )
+                runCatching { terminalService.onBridgeLocksNoLongerNeeded(this@TerminalBridge) }
+            }
     }
 
     private fun scheduleAutoReconnect(
@@ -964,6 +1007,7 @@ class TerminalBridge(
         lastKnownNetworkState = null
 
         // Cancel all coroutines first
+        waitingLockLimitJob = null
         bridgeScope.cancel()
         bridgeJob.cancel()
 
