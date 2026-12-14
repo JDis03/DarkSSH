@@ -34,6 +34,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.connectbot.sshlib.SftpClient
 import org.connectbot.sshlib.SftpFileHandle
 import org.connectbot.sshlib.SftpOpenFlag
+import org.connectbot.sshlib.SftpStatusCode
 import org.connectbot.sshlib.SftpResult
 import timber.log.Timber
 import java.io.EOFException
@@ -1384,7 +1385,13 @@ class TransferEngine(
             }
 
             is TransferResult.Failed -> {
-                SftpResult.IoError(result.error)
+                // A server refusal must not read as a lost connection: SftpClient2.uploadFile
+                // marks the SFTP session dead on IoError, which broke every later operation
+                // after e.g. one "permission denied" upload.
+                when (val error = result.error) {
+                    is SftpServerRefusedException -> SftpResult.ServerError(error.statusCode, error.serverMessage)
+                    else -> SftpResult.IoError(error)
+                }
             }
 
             is TransferResult.Cancelled -> {
@@ -1397,10 +1404,20 @@ class TransferEngine(
 
 // === Extensions ===
 
+/**
+ * The server answered an SFTP request with an error status (permission denied, no space,
+ * no such file...). Unlike an I/O error, the connection is still alive. Keeps the original
+ * status so callers can tell a refusal from a lost connection.
+ */
+internal class SftpServerRefusedException(
+    val statusCode: SftpStatusCode,
+    val serverMessage: String,
+) : IOException("SFTP error $statusCode: $serverMessage")
+
 private fun SftpResult<*>.toException(): Throwable =
     when (this) {
         is SftpResult.Success -> IllegalStateException("Success is not an exception")
-        is SftpResult.ServerError -> IOException("SFTP error $statusCode: $message")
+        is SftpResult.ServerError -> SftpServerRefusedException(statusCode, message)
         is SftpResult.ProtocolError -> IOException("Protocol error: $message")
         is SftpResult.IoError -> cause
     }

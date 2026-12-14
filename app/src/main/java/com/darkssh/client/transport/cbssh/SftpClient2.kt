@@ -140,6 +140,22 @@ class SftpClient2(
         internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
         /**
+         * Builds the error for an SCP reply that is not a plain 0x00 ACK. scp answers a refusal
+         * with 0x01 (warning) or 0x02 (fatal) followed by its message, e.g.
+         * "scp: /root/x: Permission denied", which is far more useful than "No ACK".
+         */
+        internal fun scpRefusal(
+            what: String,
+            reply: ByteArray?,
+        ): String {
+            if (reply == null || reply.isEmpty()) return "$what (connection closed)"
+            val code = reply[0].toInt()
+            if (code != 1 && code != 2) return what
+            val text = String(reply, 1, reply.size - 1, Charsets.UTF_8).trim()
+            return if (text.isEmpty()) what else "$what: $text"
+        }
+
+        /**
          * SFTP channel receive window (16 MiB, validated on device at 28-32 MB/s; cbssh 0.6.10
          * defaults to 8 MiB).
          */
@@ -700,12 +716,11 @@ class SftpClient2(
             return Result.failure(sftpResult.cause)
         }
 
-        // Check if file exists (might have succeeded despite error)
-        if (exists(remotePath)) {
-            Timber.w("Upload reported error but file exists, considering success")
-            DebugLogger.w("SftpClient2", "⚠️ Upload SFTP reportó error pero el archivo existe en $remotePath")
-            return Result.success(Unit)
-        }
+        // The remote file existing is no proof of success: the upload opens it with TRUNCATE,
+        // so a refusal halfway through (e.g. disk full) leaves a partial file behind, and a
+        // refused open leaves an older file in place. Treating "exists" as success reported
+        // those uploads as complete. The SCP fallback below either writes the whole file or
+        // fails with the server's reason.
 
         // Fall back to SCP via SSH session (solo para errores de servidor/protocolo con la
         // conexión todavía viva: p.ej. el servidor rechazó la escritura SFTP).
@@ -744,7 +759,7 @@ class SftpClient2(
                     // Wait for initial ACK (0x00)
                     val ack = s.read()
                     if (ack == null || ack.isEmpty() || ack[0] != 0x00.toByte()) {
-                        return@withContext Result.failure(Exception("No ACK after SCP header"))
+                        return@withContext Result.failure(IOException(scpRefusal("No ACK after SCP header", ack)))
                     }
 
                     // Send file data
@@ -782,7 +797,7 @@ class SftpClient2(
                     // Wait for final ACK
                     val finalAck = s.read()
                     if (finalAck == null || finalAck.isEmpty() || finalAck[0] != 0x00.toByte()) {
-                        return@withContext Result.failure(Exception("No final ACK from SCP"))
+                        return@withContext Result.failure(IOException(scpRefusal("No final ACK from SCP", finalAck)))
                     }
 
                     s.sendEof()
