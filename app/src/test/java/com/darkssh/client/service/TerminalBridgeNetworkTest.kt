@@ -2,6 +2,7 @@ package com.darkssh.client.service
 
 import android.content.ClipboardManager
 import android.net.Network
+import android.os.Looper
 import com.darkssh.client.data.entity.Host
 import com.darkssh.client.data.repository.KnownHostRepository
 import com.darkssh.client.data.repository.TabRepository
@@ -21,6 +22,7 @@ import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -294,6 +296,7 @@ class TerminalBridgeNetworkTest {
 
         val deadline = System.currentTimeMillis() + 3_000L
         while (!bridge.isDisconnected.value && System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(20)
         }
 
@@ -348,6 +351,8 @@ class TerminalBridgeNetworkTest {
         while (!probed && System.currentTimeMillis() < deadline) {
             Thread.sleep(20)
         }
+        Thread.sleep(50)
+        shadowOf(Looper.getMainLooper()).idle()
 
         assertTrue(probed)
         assertFalse(bridge.isDisconnected.value)

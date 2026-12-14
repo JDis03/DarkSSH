@@ -296,6 +296,22 @@ class TerminalAuthHandlerTest {
         assertArrayEquals(SshSigning.encodePublicKey(rsaPair).publicKeyBlob, offered.single().publicKeyBlob)
     }
 
+    @Test
+    fun `remembered password survives a login that was interrupted rather than rejected`() = runBlocking {
+        CredentialStore.putPassword(host.id, "remembered", remember = true)
+        val handler = handler()
+
+        assertEquals(listOf("remembered"), handler.answer(Prompt("Password:", false)))
+        // The socket dropped mid-login: the server never said the password was wrong.
+        handler.onAttemptInterrupted()
+        assertEquals("remembered", CredentialStore.getPassword(host.id))
+
+        // A later rejection in the same handler must not remove it either, because the
+        // interrupted candidate was already forgotten.
+        handler.onAttemptFinished(success = false)
+        assertEquals("remembered", CredentialStore.getPassword(host.id))
+    }
+
     private fun handler(target: Host = host) = TerminalAuthHandler(target, bridge, service)
 
     private suspend fun TerminalAuthHandler.answer(vararg prompts: Prompt): List<String>? =

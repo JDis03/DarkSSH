@@ -3,6 +3,7 @@ package com.darkssh.client.transport
 import android.util.Base64
 import com.darkssh.client.data.entity.Host
 import com.darkssh.client.data.repository.KnownHostRepository
+import com.darkssh.client.service.ConnectFailureException
 import com.darkssh.client.service.DisconnectReason
 import com.darkssh.client.service.TerminalBridge
 import com.darkssh.client.service.TerminalService
@@ -59,6 +60,27 @@ class CbsshTerminalTransport(
             "⚠️ The server's host key changed. This can be a man-in-the-middle attack. " +
                 "Connection refused and no password was sent. If the server key was rotated " +
                 "legitimately, open Edit Host → Forget host key and connect again."
+
+        /**
+         * Turns cbssh's [AuthResult.Error] into the failure the bridge acts on. cbssh reports
+         * every exception raised during authentication this way, including a dropped socket,
+         * so an Error is not a rejection: only a cancelled prompt or an unusable key is final,
+         * and anything else is a lost connection that may be retried.
+         */
+        internal fun authErrorFailure(
+            promptCancelled: Boolean,
+            message: String,
+            cause: Throwable?,
+        ): IOException {
+            if (promptCancelled) {
+                return ConnectFailureException(DisconnectReason.NEEDS_USER, "Authentication cancelled", cause)
+            }
+            val reason = ConnectFailureException.reasonOf(cause)
+            if (reason != null) {
+                return ConnectFailureException(reason, cause?.message ?: message, cause)
+            }
+            return IOException("Connection lost during login: $message", cause)
+        }
     }
 
     // close() cancels pending connect, prompts, reads and writes. Unlike a bare
@@ -71,6 +93,9 @@ class CbsshTerminalTransport(
     @Volatile private var session: SshSession? = null
     @Volatile private var output: TerminalOutputStream? = null
     @Volatile private var connected = false
+
+    /** The current attempt's credential handler; tells a cancelled prompt from other failures. */
+    @Volatile private var authHandler: TerminalAuthHandler? = null
 
     /** Used by OS detection to open a separate exec channel on this connection. */
     fun getConnection(): SshClient? = connection
@@ -119,11 +144,15 @@ class CbsshTerminalTransport(
                 ensureActive() // Some library entry points convert cancellation to a Result.
                 when (result) {
                     ConnectResult.Success -> logNegotiatedAlgorithms(client)
-                    is ConnectResult.HostKeyRejected -> throw IOException(
+                    is ConnectResult.HostKeyRejected -> throw ConnectFailureException(
+                        DisconnectReason.HOST_KEY_REJECTED,
                         if (verifier.hostKeyChanged) HOST_KEY_CHANGED_MESSAGE else "Host key rejected",
                     )
                     is ConnectResult.TransportError -> throw IOException("SSH connection failed", result.cause)
-                    is ConnectResult.AlgorithmMismatch -> throw IOException("Algorithm mismatch: ${result.message}")
+                    is ConnectResult.AlgorithmMismatch -> throw ConnectFailureException(
+                        DisconnectReason.INCOMPATIBLE,
+                        "Algorithm mismatch: ${result.message}",
+                    )
                     is ConnectResult.ProtocolError -> throw IOException("Protocol error: ${result.message}", result.cause)
                 }
 
@@ -151,7 +180,7 @@ class CbsshTerminalTransport(
                                 } else {
                                     cause?.message ?: "Session disconnected"
                                 }
-                            bridge.dispatchDisconnect(msg, reason)
+                            bridge.dispatchDisconnect(msg, reason, this@CbsshTerminalTransport)
                         }
                     }
                 }
@@ -192,23 +221,31 @@ class CbsshTerminalTransport(
             }
         } catch (e: CancellationException) {
             close()
-            if (!bridge.isClosed) bridge.dispatchDisconnect(e.message ?: "Connection cancelled")
+            if (!bridge.isClosed) bridge.dispatchDisconnect(e.message ?: "Connection cancelled", failureReason(e), this)
             throw e
         } catch (e: Exception) {
             close()
-            if (!bridge.isClosed) bridge.dispatchDisconnect(e.message ?: "Connection failed")
+            if (!bridge.isClosed) bridge.dispatchDisconnect(e.message ?: "Connection failed", failureReason(e), this)
             throw e
         }
     }
 
+    private fun failureReason(error: Throwable): DisconnectReason =
+        if (authHandler?.cancelled == true) {
+            DisconnectReason.NEEDS_USER
+        } else {
+            ConnectFailureException.reasonOf(error) ?: DisconnectReason.UNKNOWN
+        }
+
     private suspend fun authenticate(client: SshClient) {
         val handler = TerminalAuthHandler(host, bridge, service)
+        authHandler = handler
         val username = TextSanitizer.sanitize(host.username)
         repeat(AUTH_TRIES) {
             val passwordRequests = handler.passwordRequests
             var result = withNetworkDeadline(handler.prompting) { client.authenticate(username, handler) }
             currentCoroutineContext().ensureActive()
-            handler.onAttemptFinished(result is AuthResult.Success)
+            settle(handler, result)
             // cbssh's strategy selects *only* KBI when both methods are
             // advertised. Some sshd/PAM setups advertise KBI but reject it without
             // a challenge. Preserve our existing KBI -> password fallback instead
@@ -219,22 +256,35 @@ class CbsshTerminalTransport(
                 handler.passwordRequests == passwordRequests &&
                 !handler.cancelled
             ) {
-                val password = handler.onPasswordNeeded() ?: throw CancellationException("Authentication cancelled")
+                val password = handler.onPasswordNeeded()
+                    ?: throw ConnectFailureException(DisconnectReason.NEEDS_USER, "Authentication cancelled")
                 result = withNetworkDeadline(handler.prompting) { client.authenticatePassword(username, password) }
                 currentCoroutineContext().ensureActive()
-                handler.onAttemptFinished(result is AuthResult.Success)
+                settle(handler, result)
             }
             when (result) {
                 AuthResult.Success -> return
-                is AuthResult.Error -> throw IOException("Authentication failed: ${result.message}", result.cause)
+                is AuthResult.Error -> throw authErrorFailure(handler.cancelled, result.message, result.cause)
                 is AuthResult.Failure -> {
-                    if (handler.cancelled || result.allowedMethods.none { it == "password" || it == "keyboard-interactive" }) {
-                        throw IOException("Authentication failed")
+                    if (handler.cancelled) {
+                        throw ConnectFailureException(DisconnectReason.NEEDS_USER, "Authentication cancelled")
+                    }
+                    if (result.allowedMethods.none { it == "password" || it == "keyboard-interactive" }) {
+                        throw ConnectFailureException(DisconnectReason.AUTH_FAIL, "Authentication failed")
                     }
                 }
             }
         }
-        throw IOException("Authentication failed")
+        throw ConnectFailureException(DisconnectReason.AUTH_FAIL, "Authentication failed")
+    }
+
+    /** Only a Success or the server's own Failure says anything about the password tried. */
+    private fun settle(handler: TerminalAuthHandler, result: AuthResult) {
+        when (result) {
+            AuthResult.Success -> handler.onAttemptFinished(success = true)
+            is AuthResult.Failure -> handler.onAttemptFinished(success = false)
+            is AuthResult.Error -> handler.onAttemptInterrupted()
+        }
     }
 
     override fun read(): Int {
@@ -307,7 +357,7 @@ class CbsshTerminalTransport(
                         if (!closed.get() && !bridge.isClosed) {
                             Timber.w("CbsshTerminalTransport: Ping reported NotAuthenticated — disconnecting")
                             connected = false
-                            bridge.dispatchDisconnect("Session disconnected", DisconnectReason.IO_ERROR)
+                            bridge.dispatchDisconnect("Session disconnected", DisconnectReason.IO_ERROR, this@CbsshTerminalTransport)
                             close()
                         }
                         break
@@ -330,7 +380,7 @@ class CbsshTerminalTransport(
                                 } else {
                                     DisconnectReason.IO_ERROR
                                 }
-                            bridge.dispatchDisconnect("Connection timed out (server not responding)", reason)
+                            bridge.dispatchDisconnect("Connection timed out (server not responding)", reason, this@CbsshTerminalTransport)
                             close()
                             break
                         }

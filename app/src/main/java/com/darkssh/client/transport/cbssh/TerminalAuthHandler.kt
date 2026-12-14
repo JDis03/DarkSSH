@@ -4,6 +4,7 @@ import com.darkssh.client.data.entity.Host
 import com.darkssh.client.service.CredentialStore
 import com.darkssh.client.service.TerminalBridge
 import com.darkssh.client.service.TerminalService
+import com.darkssh.client.service.UnsupportedKeyException
 import com.darkssh.client.transport.KeyboardInteractivePassword
 import com.darkssh.client.util.PubkeyUtils
 import kotlinx.coroutines.CancellationException
@@ -56,7 +57,7 @@ internal class TerminalAuthHandler(
                 if (pair.public is DSAPublicKey) {
                     if (assignedId != null) {
                         Timber.w("SSH: Assigned key is deprecated DSA — rejecting explicitly")
-                        throw IllegalArgumentException(UNSUPPORTED_DSA_KEY_MESSAGE)
+                        throw UnsupportedKeyException(UNSUPPORTED_DSA_KEY_MESSAGE)
                     }
                     Timber.w("SSH: Skipping deprecated DSA key (not supported by cbssh)")
                     return@mapNotNull null
@@ -164,6 +165,16 @@ internal class TerminalAuthHandler(
         } else {
             rejectCandidate()
         }
+    }
+
+    /**
+     * The attempt ended without an answer from the server about the password (the connection
+     * dropped, a timeout, or a prompt was cancelled). Forget the candidate but keep a saved
+     * password: only the server's own rejection may remove it.
+     */
+    fun onAttemptInterrupted() {
+        candidatePassword = null
+        candidateWasSaved = false
     }
 
     private fun rejectCandidate() {
