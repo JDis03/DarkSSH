@@ -133,6 +133,44 @@ class TransferEngineUploadTest {
     }
 
     @Test
+    fun `uploadCompat keeps a server refusal as ServerError, not as a lost connection`() = runTest {
+        localFile.writeBytes(ByteArray(10))
+        whenever(sftp.open(any(), any(), any()))
+            .thenReturn(SftpResult.ServerError(SftpStatusCode.PERMISSION_DENIED, "denied"))
+
+        val result = TransferEngine(sftp, TransferConfig()).uploadCompat(localFile, "remote.bin")
+
+        assertTrue("Expected ServerError, got: $result", result is SftpResult.ServerError)
+        result as SftpResult.ServerError
+        assertEquals(SftpStatusCode.PERMISSION_DENIED, result.statusCode)
+        assertEquals("denied", result.message)
+    }
+
+    @Test
+    fun `uploadCompat keeps a refused write as ServerError`() = runTest {
+        localFile.writeBytes(ByteArray(10))
+        whenever(sftp.open(any(), any(), any())).thenReturn(SftpResult.Success(handle))
+        whenever(sftp.write(eq(handle), any(), any()))
+            .thenReturn(SftpResult.ServerError(SftpStatusCode.FAILURE, "No space left on device"))
+        whenever(sftp.close(handle)).thenReturn(SftpResult.Success(Unit))
+
+        val result = TransferEngine(sftp, TransferConfig()).uploadCompat(localFile, "remote.bin")
+
+        assertTrue("Expected ServerError, got: $result", result is SftpResult.ServerError)
+        assertEquals(SftpStatusCode.FAILURE, (result as SftpResult.ServerError).statusCode)
+    }
+
+    @Test
+    fun `uploadCompat still reports a dropped connection as IoError`() = runTest {
+        localFile.writeBytes(ByteArray(10))
+        whenever(sftp.open(any(), any(), any())).thenReturn(SftpResult.IoError(IOException("Broken pipe")))
+
+        val result = TransferEngine(sftp, TransferConfig()).uploadCompat(localFile, "remote.bin")
+
+        assertTrue("Expected IoError, got: $result", result is SftpResult.IoError)
+    }
+
+    @Test
     fun `upload with an empty local file succeeds with zero bytes`() = runTest {
         // localFile is already empty (freshly created temp file)
         val engine = TransferEngine(sftp, TransferConfig())

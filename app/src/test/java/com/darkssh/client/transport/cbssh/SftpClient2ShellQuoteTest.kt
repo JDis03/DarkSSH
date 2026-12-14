@@ -31,4 +31,15 @@ class SftpClient2ShellQuoteTest {
         val names = listOf("/tmp/it's a file", "/tmp/x'; touch /tmp/pwned; echo '", "/tmp/\$HOME `id` *")
         assertEquals(names, shellArgs(*names.toTypedArray()))
     }
+
+    @Test
+    fun `scp refusal keeps the server's message`() {
+        val reply = byteArrayOf(2) + "scp: /root/x: Permission denied\n".toByteArray()
+        assertEquals("No ACK: scp: /root/x: Permission denied", SftpClient2.scpRefusal("No ACK", reply))
+    }
+
+    @Test
+    fun `scp refusal without a reply says the connection closed`() {
+        assertEquals("No ACK (connection closed)", SftpClient2.scpRefusal("No ACK", null))
+    }
 }
