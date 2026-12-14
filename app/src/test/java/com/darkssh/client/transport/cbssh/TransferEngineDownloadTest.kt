@@ -415,4 +415,35 @@ class TransferEngineDownloadTest {
 
         assertTrue("Expected Failed, got: $result", result is TransferResult.Failed)
     }
+    @Test
+    fun `one tiny short read does not shrink every later read to that size`() = runTest {
+        stubOpenAndCloseSucceed()
+        val data = ByteArray(512 * 1024) { (it * 7 % 253).toByte() }
+        whenever(sftp.stat("remote.bin")).thenReturn(SftpResult.Success(SftpAttributes(size = data.size.toLong())))
+        var calls = 0
+        var firstAnswer = true
+        val oddServer =
+            object : SftpClient by sftp {
+                override suspend fun read(
+                    handle: SftpFileHandle,
+                    offset: Long,
+                    length: Int,
+                ): SftpResult<ByteArray?> {
+                    calls++
+                    if (offset >= data.size) return SftpResult.Success(null)
+                    // The very first answer is 10 bytes, every later one is full.
+                    val n = if (firstAnswer && offset == 0L) 10 else minOf(length, data.size - offset.toInt())
+                    if (offset == 0L) firstAnswer = false
+                    return SftpResult.Success(data.copyOfRange(offset.toInt(), offset.toInt() + n))
+                }
+            }
+        val engine = TransferEngine(oddServer, TransferConfig(chunkSize = 64 * 1024, initialPipelineDepth = 4))
+
+        val result = engine.download("remote.bin", localFile)
+
+        assertTrue("Expected Success, got: $result", result is TransferResult.Success)
+        assertEquals(data.toList(), localFile.readBytes().toList())
+        // 512 KiB at >= 16 KiB per request is at most ~40 reads; a 10-byte stride would need ~52,000.
+        assertTrue("Too many reads ($calls): stride shrank to the tiny answer", calls < 100)
+    }
 }

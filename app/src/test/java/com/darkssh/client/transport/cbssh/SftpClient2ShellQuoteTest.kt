@@ -1,6 +1,9 @@
 package com.darkssh.client.transport.cbssh
 
+import org.connectbot.sshlib.SftpResult
+import org.connectbot.sshlib.SftpStatusCode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -41,5 +44,12 @@ class SftpClient2ShellQuoteTest {
     @Test
     fun `scp refusal without a reply says the connection closed`() {
         assertEquals("No ACK (connection closed)", SftpClient2.scpRefusal("No ACK", null))
+    }
+    @Test
+    fun `failed upload keeps the SFTP reason in front of the SCP one`() {
+        val refused = SftpResult.ServerError(SftpStatusCode.PERMISSION_DENIED, "Permission denied")
+        val msg = SftpClient2.uploadRefusal(refused, "No ACK after SCP header (connection closed)")
+        assertTrue(msg, msg.startsWith("SFTP error PERMISSION_DENIED: Permission denied"))
+        assertTrue(msg, msg.endsWith("(SCP fallback: No ACK after SCP header (connection closed))"))
     }
 }
