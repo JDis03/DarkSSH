@@ -8,6 +8,7 @@ import com.darkssh.client.data.entity.Pubkey
 import com.darkssh.client.data.repository.KnownHostRepository
 import com.darkssh.client.data.repository.PubkeyRepository
 import com.darkssh.client.service.CredentialStore
+import com.darkssh.client.service.DisconnectReason
 import com.darkssh.client.service.TerminalBridge
 import com.darkssh.client.service.TerminalService
 import com.darkssh.client.service.OsDetector
@@ -256,7 +257,7 @@ class SshTerminalDockerIntegrationTest {
         }
         assertTrue("A host-key mismatch must fail connect, not merely skip authentication", failure != null)
         assertFalse("A rejected host must never become connected", ssh.isConnected())
-        verify(bridge).dispatchDisconnect(SSH.HOST_KEY_CHANGED_MESSAGE)
+        verify(bridge).dispatchDisconnect(SSH.HOST_KEY_CHANGED_MESSAGE, DisconnectReason.HOST_KEY_REJECTED, ssh)
         verify(bridge, never()).onConnected()
         runBlocking {
             // Prove verification was reached, rather than passing on an unrelated startup failure.

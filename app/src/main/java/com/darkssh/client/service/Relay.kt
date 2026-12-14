@@ -33,9 +33,9 @@ class Relay(
                             val inGrace = bridge.inGracePeriodFlow.value
                             Timber.w("Relay: EOF (inGracePeriod=$inGrace)")
                             if (inGrace) {
-                                bridge.dispatchDisconnect("Network connection lost", DisconnectReason.NETWORK_LOST)
+                                bridge.dispatchDisconnect("Network connection lost", DisconnectReason.NETWORK_LOST, transport)
                             } else {
-                                bridge.dispatchDisconnect("Connection closed by remote", DisconnectReason.REMOTE_EOF)
+                                bridge.dispatchDisconnect("Connection closed by remote", DisconnectReason.REMOTE_EOF, transport)
                             }
                         }
                         break
@@ -54,9 +54,9 @@ class Relay(
                     val inGrace = bridge.inGracePeriodFlow.value
                     Timber.e(e, "Relay error (inGracePeriod=$inGrace): ${e.message}")
                     if (inGrace) {
-                        bridge.dispatchDisconnect(e.message ?: "Network connection lost", DisconnectReason.NETWORK_LOST)
+                        bridge.dispatchDisconnect(e.message ?: "Network connection lost", DisconnectReason.NETWORK_LOST, transport)
                     } else {
-                        bridge.dispatchDisconnect(e.message ?: "Connection lost", DisconnectReason.IO_ERROR)
+                        bridge.dispatchDisconnect(e.message ?: "Connection lost", DisconnectReason.IO_ERROR, transport)
                     }
                 } else {
                     android.util.Log.d("Relay", "Relay IO error ignored (bridge already closed): ${e.message}")

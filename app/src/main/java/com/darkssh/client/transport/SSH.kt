@@ -4,6 +4,7 @@ import android.util.Base64
 import com.darkssh.client.data.entity.Host
 import com.darkssh.client.data.entity.KnownHost
 import com.darkssh.client.data.repository.KnownHostRepository
+import com.darkssh.client.service.ConnectFailureException
 import com.darkssh.client.service.CredentialStore
 import com.darkssh.client.service.DisconnectReason
 import com.darkssh.client.service.TerminalBridge
@@ -53,6 +54,14 @@ class SSH(
     /** Set by the verifier when a pinned host presented an unknown key. */
     @Volatile
     private var hostKeyChanged = false
+
+    /** Set when the user declined (or was not asked to accept) an unknown host key. */
+    @Volatile
+    private var hostKeyDeclined = false
+
+    /** Set when a password, passphrase or keyboard-interactive prompt came back empty. */
+    @Volatile
+    private var promptDeclined = false
 
     @Volatile
     private var connection: Connection? = null
@@ -111,7 +120,7 @@ class SSH(
                         Timber.e("$TAG: Keepalive failed $consecutiveFailures times, disconnecting bridge")
                         keepAliveRunning = false
                         connected = false
-                        bridge.dispatchDisconnect("Connection timed out (keepalive failed)", DisconnectReason.IO_ERROR)
+                        bridge.dispatchDisconnect("Connection timed out (keepalive failed)", DisconnectReason.IO_ERROR, this@SSH)
                         break
                     }
                 }
@@ -150,6 +159,8 @@ class SSH(
 
             preferKnownHostKeyAlgorithms(conn)
             hostKeyChanged = false
+            hostKeyDeclined = false
+            promptDeclined = false
             val verifier = HostKeyVerifier()
 
             // Connect with timeout (prevents indefinite hang)
@@ -167,7 +178,11 @@ class SSH(
 
             Timber.d("$TAG: Starting authentication...")
             if (!authenticate(conn)) {
-                throw IOException("Authentication failed")
+                throw if (promptDeclined) {
+                    ConnectFailureException(DisconnectReason.NEEDS_USER, "Authentication cancelled")
+                } else {
+                    ConnectFailureException(DisconnectReason.AUTH_FAIL, "Authentication failed")
+                }
             }
             Timber.d("$TAG: Authentication successful, finishing connection...")
             finishConnection(conn)
@@ -184,13 +199,19 @@ class SSH(
             // transport?.close() which interrupts conn.connect() with an IOException –
             // we must NOT call dispatchDisconnect again in that case (double-close crash).
             if (!bridge.isClosed) {
-                val reason =
-                    if (hostKeyChanged) {
-                        HOST_KEY_CHANGED_MESSAGE
-                    } else {
-                        e.message ?: "Connection failed"
+                val message =
+                    when {
+                        hostKeyChanged -> HOST_KEY_CHANGED_MESSAGE
+                        hostKeyDeclined -> "Host key rejected"
+                        else -> e.message ?: "Connection failed"
                     }
-                bridge.dispatchDisconnect(reason)
+                val reason =
+                    when {
+                        hostKeyChanged || hostKeyDeclined -> DisconnectReason.HOST_KEY_REJECTED
+                        promptDeclined -> DisconnectReason.NEEDS_USER
+                        else -> ConnectFailureException.reasonOf(e) ?: DisconnectReason.UNKNOWN
+                    }
+                bridge.dispatchDisconnect(message, reason, this)
             }
             throw e
         }
@@ -282,6 +303,7 @@ class SSH(
                     }
                 } else {
                     Timber.d("$TAG: No password provided, breaking auth loop")
+                    promptDeclined = true
                     break
                 }
             }
@@ -338,6 +360,7 @@ class SSH(
                     password = bridge.promptForInputBlocking("Password for key \"${pubkey.nickname}\":", false)
                     if (password == null) {
                         Timber.d("$TAG: Key unlock prompt cancelled for ${pubkey.nickname}")
+                        promptDeclined = true
                         return false
                     }
                 }
@@ -497,7 +520,7 @@ class SSH(
         Timber.w(reason, "$TAG: SSH connection lost (inGrace=$inGrace)")
         val disconnectReason = if (inGrace) DisconnectReason.NETWORK_LOST else DisconnectReason.IO_ERROR
         val message = if (inGrace) "Network connection lost" else (reason?.message ?: "Connection lost")
-        bridge.dispatchDisconnect(message, disconnectReason)
+        bridge.dispatchDisconnect(message, disconnectReason, this)
     }
 
     override fun replyToChallenge(
@@ -520,7 +543,11 @@ class SSH(
                 Timber.d("$TAG: Answering keyboard-interactive with saved password")
                 return arrayOf(saved)
             }
-            val typed = bridge.promptForInputBlocking(firstPrompt!!, false) ?: return null
+            val typed =
+                bridge.promptForInputBlocking(firstPrompt!!, false) ?: run {
+                    promptDeclined = true
+                    return null
+                }
             interactivePassword = typed
             interactivePasswordWasSaved = false
             return arrayOf(typed)
@@ -529,8 +556,10 @@ class SSH(
         val responses = mutableListOf<String>()
         prompt?.forEachIndexed { i, p ->
             val response =
-                bridge.promptForInputBlocking(p, echo?.get(i) ?: false)
-                    ?: return null
+                bridge.promptForInputBlocking(p, echo?.get(i) ?: false) ?: run {
+                    promptDeclined = true
+                    return null
+                }
             responses.add(response)
         }
         return responses.toTypedArray()
@@ -591,6 +620,7 @@ class SSH(
                     }
                     Timber.d("$TAG: Host key saved to database")
                 } else {
+                    hostKeyDeclined = true
                     Timber.w("$TAG: User rejected host key, connection will fail")
                 }
                 accepted

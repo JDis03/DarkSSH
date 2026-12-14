@@ -1,6 +1,7 @@
 package com.darkssh.client.service
 
 import android.content.ClipboardManager
+import android.os.Looper
 import com.darkssh.client.data.entity.Host
 import com.darkssh.client.data.repository.KnownHostRepository
 import com.darkssh.client.data.repository.TabRepository
@@ -13,6 +14,7 @@ import org.mockito.Mockito.mock
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -71,6 +73,8 @@ class TerminalBridgeDisconnectTest {
         }
         startGate.countDown()
         assertTrue(done.await(5, TimeUnit.SECONDS))
+        // Reports from other threads are handled on the main thread, in order.
+        shadowOf(Looper.getMainLooper()).idle()
 
         assertTrue(bridge.isDisconnected.value)
         verify(terminalService, times(1)).onBridgeDisconnected(bridge, DisconnectReason.IO_ERROR)
@@ -106,6 +110,7 @@ class TerminalBridgeDisconnectTest {
 
         val deadline = System.currentTimeMillis() + 3_000L
         while (!bridge.isDisconnected.value && System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(20)
         }
 
