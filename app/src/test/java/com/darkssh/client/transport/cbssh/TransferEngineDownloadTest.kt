@@ -376,4 +376,43 @@ class TransferEngineDownloadTest {
         verify(sftp).close(handle)
         assertTrue("sftp.close(handle) must run under NonCancellable active Job", closeWasActive)
     }
+
+    /** Serves [data] but never returns more than [cap] bytes per read, like Apache MINA SSHD (63 KiB). */
+    private fun cappedSftp(data: ByteArray, cap: Int, endAt: Int = data.size): SftpClient =
+        object : SftpClient by sftp {
+            override suspend fun read(
+                handle: SftpFileHandle,
+                offset: Long,
+                length: Int,
+            ): SftpResult<ByteArray?> {
+                if (offset >= endAt) return SftpResult.Success(null)
+                val n = minOf(length, cap, endAt - offset.toInt())
+                return SftpResult.Success(data.copyOfRange(offset.toInt(), offset.toInt() + n))
+            }
+        }
+
+    @Test
+    fun `download stays byte-identical when the server caps every read below chunkSize`() = runTest {
+        stubOpenAndCloseSucceed()
+        val data = ByteArray(1000) { (it * 31 % 251).toByte() }
+        whenever(sftp.stat("remote.bin")).thenReturn(SftpResult.Success(SftpAttributes(size = data.size.toLong())))
+        val engine = TransferEngine(cappedSftp(data, cap = 63), TransferConfig(chunkSize = 128, initialPipelineDepth = 4))
+
+        val result = engine.download("remote.bin", localFile)
+
+        assertTrue("Expected Success, got: $result", result is TransferResult.Success)
+        assertEquals(data.toList(), localFile.readBytes().toList())
+    }
+
+    @Test
+    fun `download fails instead of succeeding when the remote file ends before its stat size`() = runTest {
+        stubOpenAndCloseSucceed()
+        val data = ByteArray(1000) { 5 }
+        whenever(sftp.stat("remote.bin")).thenReturn(SftpResult.Success(SftpAttributes(size = data.size.toLong())))
+        val engine = TransferEngine(cappedSftp(data, cap = 63, endAt = 400), TransferConfig(chunkSize = 128))
+
+        val result = engine.download("remote.bin", localFile)
+
+        assertTrue("Expected Failed, got: $result", result is TransferResult.Failed)
+    }
 }
