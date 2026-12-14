@@ -279,7 +279,11 @@ class TerminalBridgeStateMachineTest {
         currentNetworkInfo = wifi
         bridge.onNetworkRestored(wifi)
 
-        waitUntil { createdTransports.size == 3 && bridge.sessionState.value is SessionState.Connected }
+        waitUntil {
+            createdTransports.size == 3 &&
+                bridge.sessionState.value is SessionState.Connected &&
+                createdTransports[1].closed.get()
+        }
         assertTrue("Doomed 4G transport must be closed immediately", createdTransports[1].closed.get())
         assertEquals(SessionState.Connected, bridge.sessionState.value)
 

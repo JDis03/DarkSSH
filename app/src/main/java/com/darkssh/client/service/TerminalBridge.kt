@@ -49,6 +49,12 @@ class TerminalBridge(
     },
 ) : TerminalSessionClient {
     companion object {
+        /**
+         * Where old transports are closed. It outlives every bridge on purpose: a bridge's own
+         * scope is cancelled in [close], which would drop the close of its last transport.
+         */
+        private val transportCloseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         /** Android SOCK_DESTROY kills TCP sockets ~50-200ms before ConnectivityManager.onLost(). */
         internal const val NETWORK_LOSS_CORRELATION_MS = 5_000L
         internal const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
@@ -436,6 +442,20 @@ class TerminalBridge(
             }
     }
 
+    /**
+     * Closes a transport off the main thread without waiting for it. Trilead's close takes the
+     * channel send lock, which a write stuck on a dead socket can hold for a long time, so a
+     * synchronous close on the main thread could freeze the app. A replaced transport's late
+     * reports are dropped by [dispatchDisconnect]'s source check, so nothing waits on this.
+     */
+    private fun closeTransportInBackground(oldTransport: AbsTransport?) {
+        if (oldTransport == null) return
+        transportCloseScope.launch {
+            runCatching { oldTransport.close() }
+                .onFailure { Timber.d(it, "Closing the previous transport ended with an error") }
+        }
+    }
+
     private fun teardownCurrentTransport() {
         activeAttemptGen.set(0)
         networkGracePeriodJob?.cancel()
@@ -460,7 +480,7 @@ class TerminalBridge(
 
         val oldTransport = transport
         transport = null
-        oldTransport?.close()
+        closeTransportInBackground(oldTransport)
 
         cancelPendingPrompt()
     }
@@ -1136,7 +1156,7 @@ class TerminalBridge(
 
         // Close channels and transport (Channel.close() is idempotent)
         transportOperations.close()
-        transport?.close()
+        closeTransportInBackground(transport)
         transport = null
 
         // Clean terminal session
