@@ -382,6 +382,20 @@ class TerminalService : Service(), ConnectivityMonitor.Listener {
         }
     }
 
+    /**
+     * A bridge stopped needing the wake lock and Wi-Fi lock without disconnecting (it has been
+     * waiting for a network for too long). Releases them if no other bridge still needs them.
+     */
+    fun onBridgeLocksNoLongerNeeded(bridge: TerminalBridge) {
+        serviceScope.launch(Dispatchers.Main) {
+            if (bridge !in _bridges.value) return@launch
+            if (_bridges.value.none { it.needsActiveLocks() }) {
+                releaseConnectionLocks()
+            }
+            updateForegroundNotification()
+        }
+    }
+
     private fun updateForegroundNotification() {
         val bridges = _bridges.value
         val active = bridges.firstOrNull { it.needsActiveLocks() } ?: bridges.firstOrNull() ?: return

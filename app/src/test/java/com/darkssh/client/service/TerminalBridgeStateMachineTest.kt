@@ -23,6 +23,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
@@ -171,6 +172,53 @@ class TerminalBridgeStateMachineTest {
         assertEquals(SessionState.Connected, bridge.sessionState.value)
         assertSame("DarkTerminalSession must be reused across reconnects", originalSession, bridge.darkTerminalSession)
         assertEquals(32f, bridge.fontSize.value, 0.01f)
+        bridge.close()
+    }
+
+    @Test
+    fun `waiting for network releases connection locks after the limit but still reconnects`() {
+        val createdTransports = CopyOnWriteArrayList<FakeTransport>()
+        val bridge = TerminalBridge(
+            host = host,
+            terminalService = terminalService,
+            knownHostRepository = knownHostRepository,
+            tabRepository = tabRepository,
+            clipboardManager = clipboardManager,
+            tabId = "tab-lock-limit",
+            transportFactory = { h, b, s, _ ->
+                FakeTransport(h, b, s) { t -> t.markConnected() }.also { createdTransports.add(it) }
+            },
+        ).apply {
+            reconnectDelayOverrideMs = 10L
+            waitingForNetworkLockLimitOverrideMs = 200L
+        }
+
+        bridge.startConnection()
+        waitUntil { bridge.sessionState.value is SessionState.Connected }
+
+        bridge.dispatchDisconnect("Connection closed by remote", DisconnectReason.REMOTE_EOF)
+        isNetworkAvailableFlow.value = false
+        currentNetworkInfo = null
+        bridge.onNetworkLost(mock(Network::class.java), setOf("192.168.50.58"))
+        drainMain()
+        assertTrue(bridge.sessionState.value is SessionState.WaitingForNetwork)
+        assertTrue(bridge.needsActiveLocks())
+
+        // Still no network after the limit: keep waiting, but stop keeping the phone awake
+        drainMain(300L)
+        assertTrue(bridge.sessionState.value is SessionState.WaitingForNetwork)
+        assertFalse(bridge.needsActiveLocks())
+        verify(terminalService).onBridgeLocksNoLongerNeeded(bridge)
+
+        // The network comes back -> reconnects and needs the locks again
+        val restoredWifi = ConnectivityMonitor.NetworkInfo(true, setOf("192.168.50.58"), "867", 1)
+        isNetworkAvailableFlow.value = true
+        currentNetworkInfo = restoredWifi
+        bridge.onNetworkRestored(restoredWifi)
+
+        waitUntil { createdTransports.size == 2 && bridge.sessionState.value is SessionState.Connected }
+        assertEquals(SessionState.Connected, bridge.sessionState.value)
+        assertTrue(bridge.needsActiveLocks())
         bridge.close()
     }
 
