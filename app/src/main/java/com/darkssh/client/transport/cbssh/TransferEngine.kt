@@ -674,9 +674,13 @@ class TransferEngine(
                     val expected = min(request.length.toLong(), totalBytes - request.offset).toInt()
                     var data: ByteArray = chunk
                     if (data.size < expected) {
-                        if (data.isNotEmpty() && data.size < chunkSize) {
-                            Timber.i("[DL] Server capped read at ${data.size}B (asked ${request.length}B); shrinking stride")
-                            chunkSize = data.size
+                        // Never shrink below MIN_READ_STRIDE: one odd tiny answer (a FUSE
+                        // mount returning a few bytes) must not turn every later request into
+                        // a tiny read. A cap below the floor is still handled by the gap fill.
+                        val stride = max(data.size, MIN_READ_STRIDE)
+                        if (data.isNotEmpty() && stride < chunkSize) {
+                            Timber.i("[DL] Server capped read at ${data.size}B (asked ${request.length}B); stride now ${stride}B")
+                            chunkSize = stride
                         }
                         data =
                             fillShortRead(handle, request.offset, data, expected)
@@ -1403,6 +1407,9 @@ class TransferEngine(
 }
 
 // === Extensions ===
+
+/** Smallest read stride the download pipeline shrinks to after a short SFTP read. */
+internal const val MIN_READ_STRIDE = 16 * 1024
 
 /**
  * The server answered an SFTP request with an error status (permission denied, no space,

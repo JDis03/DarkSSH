@@ -139,6 +139,21 @@ class SftpClient2(
          */
         internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
+        /** User-facing error for an upload SFTP refused and the SCP fallback could not finish. */
+        internal fun uploadRefusal(
+            sftpResult: SftpResult<*>,
+            scpMessage: String?,
+        ): String {
+            val sftpWhy =
+                when (sftpResult) {
+                    is SftpResult.ServerError -> "SFTP error ${sftpResult.statusCode}: ${sftpResult.message}"
+                    is SftpResult.ProtocolError -> "Protocol error: ${sftpResult.message}"
+                    is SftpResult.IoError -> sftpResult.cause.message ?: "I/O error"
+                    is SftpResult.Success -> "unknown error"
+                }
+            return if (scpMessage.isNullOrBlank()) sftpWhy else "$sftpWhy (SCP fallback: $scpMessage)"
+        }
+
         /**
          * Builds the error for an SCP reply that is not a plain 0x00 ACK. scp answers a refusal
          * with 0x01 (warning) or 0x02 (fatal) followed by its message, e.g.
@@ -726,7 +741,13 @@ class SftpClient2(
         // conexión todavía viva: p.ej. el servidor rechazó la escritura SFTP).
         Timber.w("SFTP upload failed, falling back to SCP")
         DebugLogger.w("SftpClient2", "⚠️ SFTP upload falló, intentando SCP fallback")
-        return uploadViaScp(localFile, remotePath, onProgress)
+        val scpResult = uploadViaScp(localFile, remotePath, onProgress)
+        val scpError = scpResult.exceptionOrNull() ?: return scpResult
+        if (scpError is CancellationException) return scpResult
+        // Keep the server's own reason in front: when SCP is missing or blocked (SFTP-only
+        // and chroot setups), the SCP error alone ("No ACK ... (connection closed)") would
+        // hide why the upload was refused in the first place.
+        return Result.failure(IOException(uploadRefusal(sftpResult, scpError.message), scpError))
     }
 
     /**
