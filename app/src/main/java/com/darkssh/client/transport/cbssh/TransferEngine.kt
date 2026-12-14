@@ -551,7 +551,11 @@ class TransferEngine(
 
             var readOffset = resumeFrom
             var lastProgressBytes = resumeFrom
-            val chunkSize = config.chunkSize
+            // Stride between pipelined read offsets. Starts at config.chunkSize and shrinks to
+            // the server's real per-read cap the first time it answers with a short read
+            // (e.g. Apache MINA SSHD caps SSH_FXP_READ at 63 KiB by default), so later
+            // requests stop needing a gap-fill round trip.
+            var chunkSize = config.chunkSize
 
             // Adaptive sliding window
             val window = ArrayDeque<PipelineRequest>(config.maxPipelineDepth)
@@ -560,10 +564,12 @@ class TransferEngine(
                 // Pre-fill pipeline
                 while (window.size < currentPipelineDepth && readOffset < totalBytes) {
                     val offset = readOffset
-                    readOffset += chunkSize
+                    val length = chunkSize
+                    readOffset += length
                     window.addLast(
                         PipelineRequest(
                             offset = offset,
+                            length = length,
                             // El timestamp se toma DENTRO del async, justo antes del read real:
                             // medir desde el encolado incluiría la espera de thread del pool de
                             // coroutines, inflando el "RTT" y provocando auto-congestión medida
@@ -572,7 +578,7 @@ class TransferEngine(
                             deferred =
                                 async {
                                     val start = System.nanoTime()
-                                    sftp.read(handle, offset, chunkSize) to start
+                                    sftp.read(handle, offset, length) to start
                                 },
                         ),
                     )
@@ -605,7 +611,7 @@ class TransferEngine(
                                     coroutineContext.ensureActive()
                                     if (result.cause is CancellationException) throw result.cause
                                     // Retry this chunk
-                                    val retryResult = retryChunk(handle, request.offset, chunkSize)
+                                    val retryResult = retryChunk(handle, request.offset, request.length)
                                     if (retryResult != null) {
                                         totalRetries++
                                         retryResult
@@ -632,7 +638,7 @@ class TransferEngine(
                             // CancellationException, so an unguarded rethrow here would
                             // kill the retry-on-timeout path and misreport network stalls
                             // as user cancellation (quality-001).
-                            val retryResult = retryChunk(handle, request.offset, chunkSize)
+                            val retryResult = retryChunk(handle, request.offset, request.length)
                             if (retryResult != null) {
                                 totalRetries++
                                 retryResult
@@ -647,7 +653,7 @@ class TransferEngine(
                             throw e
                         } catch (e: Exception) {
                             // Timeout or other error - try to retry
-                            val retryResult = retryChunk(handle, request.offset, chunkSize)
+                            val retryResult = retryChunk(handle, request.offset, request.length)
                             if (retryResult != null) {
                                 totalRetries++
                                 retryResult
@@ -660,9 +666,32 @@ class TransferEngine(
                             }
                         }
 
+                    // SFTP lets a server answer SSH_FXP_READ with fewer bytes than requested,
+                    // and the window writes chunks back to back. Writing a short chunk as is
+                    // would shift every later byte and leave a silently corrupted file, so
+                    // fill the rest of this request's range before writing it.
+                    val expected = min(request.length.toLong(), totalBytes - request.offset).toInt()
+                    var data: ByteArray = chunk
+                    if (data.size < expected) {
+                        if (data.isNotEmpty() && data.size < chunkSize) {
+                            Timber.i("[DL] Server capped read at ${data.size}B (asked ${request.length}B); shrinking stride")
+                            chunkSize = data.size
+                        }
+                        data =
+                            fillShortRead(handle, request.offset, data, expected)
+                                ?: return@coroutineScope TransferResult.Failed(
+                                    EOFException(
+                                        "Remote file ended at ${request.offset + data.size} of $totalBytes bytes " +
+                                            "or could not be read: $remotePath",
+                                    ),
+                                    bytesWritten,
+                                    canResume = false,
+                                )
+                    }
+
                     // Write chunk
-                    outputStream.write(chunk)
-                    bytesWritten += chunk.size
+                    outputStream.write(data)
+                    bytesWritten += data.size
                     chunksReceived++
 
                     // Progress callback
@@ -684,14 +713,16 @@ class TransferEngine(
                     // Refill pipeline (adaptive depth)
                     while (window.size < currentPipelineDepth && readOffset < totalBytes) {
                         val offset = readOffset
-                        readOffset += chunkSize
+                        val length = chunkSize
+                        readOffset += length
                         window.addLast(
                             PipelineRequest(
                                 offset = offset,
+                                length = length,
                                 deferred =
                                     async {
                                         val start = System.nanoTime()
-                                        sftp.read(handle, offset, chunkSize) to start
+                                        sftp.read(handle, offset, length) to start
                                     },
                             ),
                         )
@@ -699,6 +730,16 @@ class TransferEngine(
                 }
 
                 outputStream.flush()
+
+                // A server EOF before the size we stat'ed means the file is incomplete.
+                // Report it instead of handing the user a truncated file marked as done.
+                if (bytesWritten < totalBytes) {
+                    return@coroutineScope TransferResult.Failed(
+                        EOFException("Remote file ended at $bytesWritten of $totalBytes bytes: $remotePath"),
+                        bytesWritten,
+                        canResume = false,
+                    )
+                }
 
                 val elapsed = System.currentTimeMillis() - startTime
                 val speedKBps = if (elapsed > 0) (bytesWritten - resumeFrom) * 1000 / elapsed / 1024 else 0
@@ -1136,6 +1177,42 @@ class TransferEngine(
         return lastError ?: SftpResult.IoError(IOException("$name failed"))
     }
 
+    /**
+     * Completes a short SSH_FXP_READ answer: reads [offset] + [head].size up to [expected]
+     * bytes, retrying each piece like a normal chunk. Returns null if the server reports
+     * EOF first (the file shrank) or a piece can't be read after retries.
+     */
+    private suspend fun fillShortRead(
+        handle: SftpFileHandle,
+        offset: Long,
+        head: ByteArray,
+        expected: Int,
+    ): ByteArray? {
+        val out = java.io.ByteArrayOutputStream(expected)
+        out.write(head)
+        while (out.size() < expected) {
+            coroutineContext.ensureActive()
+            val pos = offset + out.size()
+            val want = expected - out.size()
+            val piece =
+                try {
+                    when (val r = withTimeout(config.operationTimeoutMs) { sftp.read(handle, pos, want) }) {
+                        is SftpResult.Success -> r.value ?: return null // EOF before expected size
+                        else -> retryChunk(handle, pos, want)
+                    }
+                } catch (e: TimeoutCancellationException) {
+                    retryChunk(handle, pos, want)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    retryChunk(handle, pos, want)
+                } ?: return null
+            if (piece.isEmpty()) return null
+            out.write(piece, 0, min(piece.size, want))
+        }
+        return out.toByteArray()
+    }
+
     private suspend fun retryChunk(
         handle: SftpFileHandle,
         offset: Long,
@@ -1228,6 +1305,8 @@ class TransferEngine(
 
     private data class PipelineRequest(
         val offset: Long,
+        /** Bytes requested at [offset]; the server may legally return fewer (short read). */
+        val length: Int,
         /** (resultado del read, nanoTime al INICIAR el read real dentro del async). */
         val deferred: kotlinx.coroutines.Deferred<Pair<SftpResult<ByteArray?>, Long>>,
     )

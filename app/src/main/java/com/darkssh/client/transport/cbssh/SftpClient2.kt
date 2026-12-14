@@ -41,6 +41,7 @@ import org.connectbot.sshlib.AuthResult
 import org.connectbot.sshlib.ConnectResult
 import org.connectbot.sshlib.HostKeyVerifier
 import org.connectbot.sshlib.PublicKey
+import org.connectbot.sshlib.SessionExit
 import org.connectbot.sshlib.SftpClient
 import org.connectbot.sshlib.SftpDirectoryEntry
 import org.connectbot.sshlib.SftpOpenFlag
@@ -122,11 +123,21 @@ class SftpClient2(
          */
         private const val EXEC_COMMAND_TIMEOUT_MS = 120_000L
 
+        /** How long to wait for exit-status after the command's stdout has closed. */
+        private const val EXIT_STATUS_TIMEOUT_MS = 10_000L
+
         /**
          * OpenSSH SFTP protocol extension (added in OpenSSH 9.0, April 2022) for server-side
          * data copy — see [copyFileViaSsh]. Checked against [SftpClient.extensions].
          */
         private const val EXT_COPY_DATA = "copy-data"
+
+        /**
+         * Quotes [value] as one POSIX shell word. Single quotes stop all expansion, and an
+         * embedded `'` is written as `'\''`, so a file named `it's; rm -rf ~` stays one
+         * literal argument instead of breaking out of the quoting.
+         */
+        internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
         /**
          * SFTP channel receive window (16 MiB, validated on device at 28-32 MB/s; cbssh 0.6.10
@@ -719,7 +730,7 @@ class SftpClient2(
                         ?: return@withContext Result.failure(Exception("Failed to open session"))
 
                 session.use { s ->
-                    if (!s.requestExec("scp -t $remotePath")) {
+                    if (!s.requestExec("scp -t -- ${shellQuote(remotePath)}")) {
                         return@withContext Result.failure(Exception("Failed to exec scp"))
                     }
 
@@ -1115,11 +1126,14 @@ class SftpClient2(
                         if (isDirectory) append("-r ")
                         if (overwrite) append("-f ")
                     }.trim()
-                val command = "cp $flags '$sourcePath' '$destPath'"
+                val command = "cp $flags -- ${shellQuote(sourcePath)} ${shellQuote(destPath)}"
                 DebugLogger.d("SftpClient2", "copyFileViaExec: $command")
                 if (!s.requestExec(command)) {
                     return Result.failure(Exception("Failed to exec cp command"))
                 }
+                // Close cp's stdin right away: an interactive `cp -i` alias then reads EOF,
+                // answers "no" and exits non-zero (caught below) instead of waiting forever.
+                s.sendEof()
                 // Drain stdout to EOF to ensure command completes. Bounded by
                 // EXEC_COMMAND_TIMEOUT_MS — without this, a remote `cp` that never
                 // sends CHANNEL_EOF (e.g. a cp/rm shell alias silently waiting on an
@@ -1141,7 +1155,28 @@ class SftpClient2(
                         ),
                     )
                 }
-                s.sendEof()
+                // stdout EOF only means cp stopped writing, not that it succeeded. A failed
+                // cp (permission denied, disk full, missing source) must not count as a
+                // copy, or moveFile would go on to delete the only copy of the source.
+                val exit = withTimeoutOrNull(EXIT_STATUS_TIMEOUT_MS) { s.exitInfo.await() }
+                val stderrText =
+                    buildString {
+                        while (true) {
+                            val chunk = s.stderr.tryReceive().getOrNull() ?: break
+                            append(String(chunk))
+                        }
+                    }.trim()
+                if (exit != SessionExit.Status(0L)) {
+                    val why =
+                        when (exit) {
+                            is SessionExit.Status -> "cp exited with status ${exit.code}"
+                            is SessionExit.Signal -> "cp was killed by signal ${exit.signalName}"
+                            null -> "the server did not report whether cp succeeded"
+                        }
+                    val detail = if (stderrText.isNotEmpty()) ": $stderrText" else ""
+                    DebugLogger.e("SftpClient2", "❌ copy via exec cp failed ($why)$detail")
+                    return Result.failure(IOException("Copy failed: $why$detail"))
+                }
                 DebugLogger.i("SftpClient2", "✅ copy OK via exec cp: $sourcePath → $destPath")
                 Result.success(Unit)
             }
@@ -1184,6 +1219,21 @@ class SftpClient2(
         val copyResult = copyFileViaSsh(sourcePath, destPath, isDirectory = isDirectory, overwrite = true)
         if (copyResult.isFailure) {
             return copyResult
+        }
+        // Last check before the one irreversible step: for a file, the destination must
+        // exist with the source's size. If not, keep the source and report the failure.
+        if (!isDirectory) {
+            val src = stat(sourcePath).getOrNull()
+            val dst = stat(destPath).getOrNull()
+            if (src == null || dst == null || src.size != dst.size) {
+                DebugLogger.e(
+                    "SftpClient2",
+                    "❌ moveFile: copy not verified (src=${src?.size}, dst=${dst?.size}); keeping $sourcePath",
+                )
+                return Result.failure(
+                    IOException("Move stopped: the copy at $destPath could not be verified, so $sourcePath was kept"),
+                )
+            }
         }
         return if (isDirectory) deleteDirectoryViaSsh(sourcePath) else rm(sourcePath)
     }
