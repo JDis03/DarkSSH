@@ -1258,7 +1258,17 @@ class SftpClient2(
         }
         // Last check before the one irreversible step: for a file, the destination must
         // exist with the source's size. If not, keep the source and report the failure.
-        if (!isDirectory) {
+        // A directory is only checked to exist as a directory: its contents are not compared,
+        // so the source tree is deleted on the word of copyFileViaSsh's own result.
+        if (isDirectory) {
+            val dst = stat(destPath).getOrNull()
+            if (dst == null || !dst.isDirectory) {
+                DebugLogger.e("SftpClient2", "❌ moveFile: copied directory missing at $destPath; keeping $sourcePath")
+                return Result.failure(
+                    IOException("Move stopped: no directory at $destPath after the copy, so $sourcePath was kept"),
+                )
+            }
+        } else {
             val src = stat(sourcePath).getOrNull()
             val dst = stat(destPath).getOrNull()
             if (src == null || dst == null || src.size != dst.size) {
