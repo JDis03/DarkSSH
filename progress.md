@@ -1,3 +1,8 @@
+## 2026-12-14 18:35 — ClientSSH
+**Summary**: Probado en Xiaomi 25069PTEBG el PR #1 fusionado (APK debug Trilead): reconexión automática tras RST sin prompt, cierre de pestaña con conexión muerta sin bloquear la UI, SFTP mover archivo/carpeta (incluido cruce de sistema de archivos), mover a carpeta de solo lectura conserva el origen, descarga con sha256 idéntico y upload rechazado sin matar la sesión. Encontrados 4 fallos previos ajenos al PR (keepalive Trilead ciego, fechas SFTP año 58923, symlinks a carpetas, mensaje SCP) registrados como TODO.
+**Verified**: En dispositivo vía adb (túnel 127.0.0.1:15555), APK md5 verificado igual al compilado de 5052f54e: logs de la app (cache/logs/darkssh_20261214_180541.log), iptables DROP/REJECT tcp-reset por puerto en el servidor, /proc/net/tcp6 del teléfono (FIN_WAIT1 tras cerrar pestaña), sha256sum en servidor y teléfono para move/download/upload, dumpsys dropbox sin ANR/crash, mismo PID 6068 todo el período. ./init.sh BUILD SUCCESSFUL al final. No probado: lecturas cortas SFTP, NEEDS_USER, stall de escritura >512 KB.
+**Completed**: none
+---
 ## 2026-12-14 00:27 — ClientSSH
 **Summary**: Re-revisado PR #1 tras el fix e7e0c9f5 (cierre de transportes fuera del hilo principal y verificación de directorio en moveFile), publicada aprobación en GitHub, marcado ready y fusionado con rebase en contrib/cbssh-sftp (HEAD 2e7f8af6). Pendiente decisión de UX del prompt en auto-reconnect y prueba en dispositivo.
 **Verified**: Sobre e7e0c9f5 en worktree: ./gradlew testDebugUnitTest 208 tests 0 fallos; ./gradlew integrationTest SftpClient2DockerIntegrationTest+SshTerminalDockerIntegrationTest 25/25 contra OpenSSH Docker; ./gradlew assembleRelease (R8) BUILD SUCCESSFUL. gh pr merge con --match-head-commit e7e0c9f5; git diff e7e0c9f5 2e7f8af6 vacío (árbol idéntico). Sin prueba en dispositivo.
@@ -143,8 +148,3 @@
 **Summary**: Implementado Ctrl+0 a Ctrl+9 distinguibles para la consola SSH. TerminalView intercepta sólo Ctrl puro sobre fila numérica o keypad antes del fallback ASCII y envía CSI-u ESC[48;5u a ESC[57;5u. Así Ctrl+2 y Ctrl+3 ya no colapsan a NUL/Escape. Añadidas pruebas para los diez dígitos, keypad y modificadores incompatibles.
 **Verified**: Baseline ./init.sh BUILD SUCCESSFUL; ./gradlew testDebugUnitTest --tests com.darkssh.client.terminal.emulator.KeyHandlerControlDigitTest BUILD SUCCESSFUL; ./init.sh final BUILD SUCCESSFUL; git diff --check limpio; feature_list.json válido. Pendiente smoke test en dispositivo con la TUI remota.
 **Completed**: none
----
-## 2026-09-21 — Ctrl+0 a Ctrl+9 distinguibles
-**Summary**: Implementado el envío explícito de Ctrl+0 hasta Ctrl+9 mediante CSI-u antes de la conversión ASCII heredada del terminal. La fila numérica y keypad ahora producen ESC[48;5u hasta ESC[57;5u, conservando Ctrl como modificador en lugar de colapsar a caracteres ASCII, NUL o Escape. Ctrl con Shift/Alt y teclas no numéricas mantienen su comportamiento heredado.
-**Verified**: KeyHandlerControlDigitTest verifica los diez dígitos de fila, tres teclas keypad y casos que deben permanecer sin manejar; test específico BUILD SUCCESSFUL; ./init.sh final BUILD SUCCESSFUL; git diff --check y feature_list.json válidos.
-**Completed**: feat-terminal-ctrl-digits; pendiente smoke test con la TUI remota.
