@@ -74,9 +74,6 @@ class TerminalBridge(
          */
         internal const val INITIAL_SIZE_WAIT_MS = 500L
 
-        /** The last size any terminal view reported, with the font size it was measured at. */
-        internal data class ViewportSize(val columns: Int, val rows: Int, val fontSize: Float)
-
         /**
          * All tabs share one screen, so a new bridge with the same font size starts from the
          * last size another view reported instead of the 80x24 placeholder (bug-029).
@@ -286,6 +283,9 @@ class TerminalBridge(
 
     private val _promptRequest = MutableStateFlow<PromptRequest?>(null)
     val promptRequest: StateFlow<PromptRequest?> = _promptRequest
+
+    /** A size a terminal view reported, with the font size it was measured at. */
+    internal data class ViewportSize(val columns: Int, val rows: Int, val fontSize: Float)
 
     data class NetworkState(
         val ipAddresses: Set<String>,
