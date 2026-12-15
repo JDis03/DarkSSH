@@ -6,7 +6,10 @@ import com.darkssh.client.data.repository.KnownHostRepository
 import com.darkssh.client.service.TerminalBridge
 import com.darkssh.client.service.TerminalService
 
-/** Select once, before connecting. Never retry an error with another SSH backend. */
+/**
+ * Select once, before connecting. Never retry an error with another SSH backend.
+ * cbssh is the default; Trilead ([SSH]) is only selected in builds made with -PuseCbsshTerminal=false.
+ */
 internal object TerminalTransportFactory {
     fun create(
         host: Host,

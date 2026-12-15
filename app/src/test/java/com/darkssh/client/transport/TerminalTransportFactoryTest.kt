@@ -16,7 +16,7 @@ class TerminalTransportFactoryTest {
     private val repository = mock<KnownHostRepository>()
 
     @Test
-    fun `stable backend remains available independently of migration flag`() {
+    fun `trilead backend is still available as an opt-out`() {
         val transport = TerminalTransportFactory.create(Host(), bridge, service, repository, useCbssh = false)
         assertTrue(transport is SSH)
         verifyNoInteractions(bridge, service, repository)
@@ -24,7 +24,7 @@ class TerminalTransportFactoryTest {
     }
 
     @Test
-    fun `experimental backend is only constructed on explicit opt in`() {
+    fun `cbssh backend is constructed when selected`() {
         val transport = TerminalTransportFactory.create(Host(), bridge, service, repository, useCbssh = true)
         assertTrue(transport is CbsshTerminalTransport)
         verifyNoInteractions(bridge, service, repository)
