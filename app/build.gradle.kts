@@ -29,8 +29,13 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
-        // Keep the proven terminal until the opt-in cbssh migration is validated on devices.
-        buildConfigField("boolean", "USE_CBSSH_TERMINAL", "false")
+        // cbssh is the terminal backend in every build. Trilead (SSH.kt) stays only as an opt-out:
+        // build with -PuseCbsshTerminal=false to get it. Never a runtime fallback between the two.
+        buildConfigField(
+            "boolean",
+            "USE_CBSSH_TERMINAL",
+            providers.gradleProperty("useCbsshTerminal").map { it.toBooleanStrict() }.getOrElse(true).toString(),
+        )
     }
 
     buildTypes {
@@ -45,11 +50,6 @@ android {
         debug {
             isMinifyEnabled = false
             applicationIdSuffix = ".debug"
-            buildConfigField(
-                "boolean",
-                "USE_CBSSH_TERMINAL",
-                providers.gradleProperty("useCbsshTerminal").map { it.toBooleanStrict() }.getOrElse(false).toString(),
-            )
         }
     }
 
