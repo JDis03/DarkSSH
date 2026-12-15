@@ -517,9 +517,9 @@ class SftpViewModel
             val comparator: Comparator<SftpEntry> =
                 when (s) {
                     SortBy.NAME -> compareBy<SftpEntry> { it.name.lowercase() }
-                    SortBy.SIZE -> compareBy<SftpEntry> { if (it.isDirectory) Long.MIN_VALUE else it.size }
+                    SortBy.SIZE -> compareBy<SftpEntry> { if (it.opensAsDirectory) Long.MIN_VALUE else it.size }
                     SortBy.DATE -> compareBy<SftpEntry> { it.modifiedTime ?: Long.MIN_VALUE }
-                    SortBy.TYPE -> compareBy<SftpEntry> { if (it.isDirectory) 0 else 1 }.thenBy { it.name.lowercase() }
+                    SortBy.TYPE -> compareBy<SftpEntry> { if (it.opensAsDirectory) 0 else 1 }.thenBy { it.name.lowercase() }
                 }
             return if (asc) filtered.sortedWith(comparator) else filtered.sortedWith(comparator.reversed())
         }

@@ -426,4 +426,67 @@ class SftpClient2DockerIntegrationTest {
             }
         }
     }
+
+    @Test
+    fun `lists symbolic links with their target kind and deleting a link keeps the target folder`() {
+        runBlocking {
+            val sftp = (client.openSftp() as SftpResult.Success).value
+            val base = "itest-links-${System.nanoTime()}"
+            assertTrue(sftp.mkdir(base) is SftpResult.Success)
+            assertTrue(sftp.mkdir("$base/target-dir") is SftpResult.Success)
+            val h = (sftp.open("$base/target-dir/inside.txt", setOf(SftpOpenFlag.WRITE, SftpOpenFlag.CREATE)) as SftpResult.Success).value
+            sftp.write(h, 0, "keep me".toByteArray())
+            sftp.close(h)
+            val h2 = (sftp.open("$base/target-file.txt", setOf(SftpOpenFlag.WRITE, SftpOpenFlag.CREATE)) as SftpResult.Success).value
+            sftp.write(h2, 0, "file".toByteArray())
+            sftp.close(h2)
+
+            // Links are made with ln inside the container, so the test does not depend on the
+            // order in which a server reads SSH_FXP_SYMLINK's two paths.
+            val absBase = (sftp.realpath(base) as SftpResult.Success).value
+            for ((target, link) in listOf(
+                "$absBase/target-dir" to "$absBase/link-dir",
+                "$absBase/target-file.txt" to "$absBase/link-file",
+                "$absBase/missing" to "$absBase/link-broken",
+            )) {
+                val exec = container.execInContainer("ln", "-s", target, link)
+                assertEquals("ln -s $target $link: ${exec.stderr}", 0, exec.exitCode)
+            }
+
+            val listing = (sftp.listdir(base) as SftpResult.Success).value
+            val entries = listingToEntries(sftp, listing, base).associateBy { it.name }
+
+            val linkDir = entries.getValue("link-dir")
+            assertTrue(linkDir.isSymlink)
+            org.junit.Assert.assertFalse("a link is never a directory itself", linkDir.isDirectory)
+            assertTrue(linkDir.isLinkToDirectory)
+            assertTrue(linkDir.opensAsDirectory)
+
+            val linkFile = entries.getValue("link-file")
+            assertTrue(linkFile.isSymlink)
+            org.junit.Assert.assertFalse(linkFile.isDirectory)
+            org.junit.Assert.assertFalse(linkFile.isLinkToDirectory)
+            org.junit.Assert.assertFalse(linkFile.opensAsDirectory)
+
+            val broken = entries.getValue("link-broken")
+            assertTrue(broken.isSymlink)
+            org.junit.Assert.assertFalse(broken.opensAsDirectory)
+
+            val realDir = entries.getValue("target-dir")
+            org.junit.Assert.assertFalse(realDir.isSymlink)
+            assertTrue(realDir.isDirectory)
+
+            // Opening the link lists the target folder.
+            val throughLink = (sftp.listdir(linkDir.path) as SftpResult.Success).value.map { it.filename }
+            assertTrue("listing through the link: $throughLink", throughLink.contains("inside.txt"))
+
+            // The app deletes an entry with isDirectory == false by removing that path, which for
+            // a link removes only the link.
+            assertTrue(sftp.remove(linkDir.path) is SftpResult.Success)
+            val after = (sftp.listdir(base) as SftpResult.Success).value.map { it.filename }
+            org.junit.Assert.assertFalse("link removed: $after", after.contains("link-dir"))
+            val targetAfter = (sftp.listdir("$base/target-dir") as SftpResult.Success).value.map { it.filename }
+            assertTrue("target folder kept its file: $targetAfter", targetAfter.contains("inside.txt"))
+        }
+    }
 }

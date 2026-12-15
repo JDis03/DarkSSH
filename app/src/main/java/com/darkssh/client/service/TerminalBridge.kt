@@ -68,10 +68,18 @@ class TerminalBridge(
 
         /**
          * How long a transport waits for the terminal view to report its real size before it
-         * requests the PTY. The view is normally laid out within tens of milliseconds; if it
-         * never is (e.g. a tab opened off screen), the PTY falls back to [columns]x[rows].
+         * requests the PTY. The console now shows the terminal while it connects, so the view
+         * is normally laid out within tens of milliseconds, well before the SSH handshake ends.
+         * A tab opened off screen never lays out; it falls back to [lastViewportSize].
          */
-        internal const val INITIAL_SIZE_WAIT_MS = 2_000L
+        internal const val INITIAL_SIZE_WAIT_MS = 500L
+
+        /**
+         * All tabs share one screen, so a new bridge with the same font size starts from the
+         * last size another view reported instead of the 80x24 placeholder (bug-029).
+         */
+        @Volatile
+        internal var lastViewportSize: ViewportSize? = null
 
         /** True when a disconnect [deltaMs] ago was caused by the network loss reported now. */
         internal fun isCorrelatedNetworkLoss(deltaMs: Long): Boolean = deltaMs in 0L..NETWORK_LOSS_CORRELATION_MS
@@ -144,24 +152,35 @@ class TerminalBridge(
     var transport: AbsTransport? = null
         private set
 
-    @Volatile
-    var darkTerminalSession: DarkTerminalSession? = null
-        private set
+    private val _darkTerminalSession = MutableStateFlow<DarkTerminalSession?>(null)
+
+    /**
+     * The terminal session as a flow, so the UI mounts the terminal view as soon as the session
+     * exists, while the transport is still connecting. The view then measures itself and reports
+     * its size before the PTY is requested (bug-029). A plain field gave Compose no signal.
+     */
+    val darkTerminalSessionFlow: StateFlow<DarkTerminalSession?> = _darkTerminalSession.asStateFlow()
+
+    val darkTerminalSession: DarkTerminalSession?
+        get() = _darkTerminalSession.value
 
     val terminalEmulator: TerminalEmulator?
         get() = darkTerminalSession?.emulator
 
+    private val initialViewportSize = lastViewportSize?.takeIf { it.fontSize == _fontSize.value }
+
     @Volatile
-    var columns: Int = 80
+    var columns: Int = initialViewportSize?.columns ?: 80
         private set
 
     @Volatile
-    var rows: Int = 24
+    var rows: Int = initialViewportSize?.rows ?: 24
         private set
 
     /**
      * Completed once the terminal view has reported its real size. Until then [columns] and
-     * [rows] hold placeholder defaults (80x24). Requesting the PTY with those made the remote
+     * [rows] hold an estimate: the last size another view reported at this font size, or
+     * 80x24 when there is none. Requesting the PTY with those made the remote
      * shell lay out its first prompt for the wrong width: with a large font only ~58 columns
      * fit, and zsh's PROMPT_SP marker ('%' padded to 80 columns) wrapped and stayed on screen
      * until the next resize (bug-029). Never reset: a reconnect reuses the known size.
@@ -170,7 +189,7 @@ class TerminalBridge(
 
     /**
      * Waits until the terminal view has reported its real size, at most [timeoutMs]. Returns
-     * false on timeout, in which case [columns] and [rows] are still the defaults. Transports
+     * false on timeout, in which case [columns] and [rows] are still the estimate. Transports
      * call this right before requesting the PTY.
      */
     suspend fun awaitTerminalSize(timeoutMs: Long = INITIAL_SIZE_WAIT_MS): Boolean {
@@ -265,6 +284,9 @@ class TerminalBridge(
     private val _promptRequest = MutableStateFlow<PromptRequest?>(null)
     val promptRequest: StateFlow<PromptRequest?> = _promptRequest
 
+    /** A size a terminal view reported, with the font size it was measured at. */
+    internal data class ViewportSize(val columns: Int, val rows: Int, val fontSize: Float)
+
     data class NetworkState(
         val ipAddresses: Set<String>,
         val networkId: String,
@@ -357,14 +379,15 @@ class TerminalBridge(
         try {
             Timber.d("Creating DarkTerminalSession")
 
-            darkTerminalSession = DarkTerminalSession(5000, this)
-            darkTerminalSession?.setKeyboardListener { data ->
+            val session = DarkTerminalSession(5000, this)
+            session.setKeyboardListener { data ->
                 try {
                     write(data)
                 } catch (e: Exception) {
                     Timber.e(e, "Failed to handle keyboard input")
                 }
             }
+            _darkTerminalSession.value = session
 
             Timber.d("DarkTerminalSession created successfully (emulator will be created by TerminalView)")
         } catch (e: Exception) {
@@ -388,16 +411,22 @@ class TerminalBridge(
         }
     }
 
+    /**
+     * Creates the terminal session and starts the first connection. Called on the main thread
+     * (as [TerminalService.openConnection] does) it runs at once, so [darkTerminalSessionFlow]
+     * already holds the session when the screen first draws this bridge.
+     */
     fun startConnection() {
-        if (_isClosed) return
-        bridgeScope.launch(Dispatchers.Main) {
-            try {
-                createTerminalEmulator()
-                launchTransportAttempt(isReconnect = false, attempt = 0, targetNetworkId = currentNetworkId())
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to create DarkTerminalSession")
-                disconnectCurrentAttempt("Failed to initialize terminal", DisconnectReason.UNKNOWN)
-            }
+        onBridgeThread { createSessionAndConnect("Failed to create DarkTerminalSession") }
+    }
+
+    private fun createSessionAndConnect(failureLog: String) {
+        try {
+            createTerminalEmulator()
+            launchTransportAttempt(isReconnect = false, attempt = 0, targetNetworkId = currentNetworkId())
+        } catch (e: Exception) {
+            Timber.e(e, failureLog)
+            disconnectCurrentAttempt("Failed to initialize terminal", DisconnectReason.UNKNOWN)
         }
     }
 
@@ -417,15 +446,8 @@ class TerminalBridge(
         failedOnNetworkId = null
         runCatching { terminalService.onBridgeReconnecting(this) }
 
-        bridgeScope.launch(Dispatchers.Main) {
-            try {
-                createTerminalEmulator()
-                launchTransportAttempt(isReconnect = false, attempt = 0, targetNetworkId = currentNetworkId())
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to initialize terminal on reconnect")
-                disconnectCurrentAttempt("Failed to initialize terminal", DisconnectReason.UNKNOWN)
-            }
-        }
+        // Already on the bridge thread (reconnect() goes through onBridgeThread).
+        createSessionAndConnect("Failed to initialize terminal on reconnect")
     }
 
     private fun launchTransportAttempt(
@@ -1195,13 +1217,18 @@ class TerminalBridge(
 
         // Clean terminal session
         darkTerminalSession?.finish()
-        darkTerminalSession = null
+        _darkTerminalSession.value = null
 
         // Cancel pending prompts
         cancelPendingPrompt()
 
         // Update state
         transitionTo(SessionState.Disconnected(_disconnectMessage.value, reason))
+    }
+
+    private fun rememberViewportSize(cols: Int, newRows: Int) {
+        if (cols > 0 && newRows > 0) lastViewportSize = ViewportSize(cols, newRows, _fontSize.value)
+        terminalSizeKnown.complete(Unit)
     }
 
     fun setDimensions(
@@ -1212,7 +1239,7 @@ class TerminalBridge(
     ) {
         columns = cols
         rows = newRows
-        terminalSizeKnown.complete(Unit)
+        rememberViewportSize(cols, newRows)
         transportOperations.trySend(TransportOperation.SetDimensions(cols, newRows, width, height))
         darkTerminalSession?.updateSize(cols, newRows, 0, 0)
     }
@@ -1388,7 +1415,7 @@ class TerminalBridge(
         Timber.d("Terminal size changed for [${host.nickname}|${tabId ?: "no-tab"}]: ${columns}x$rows (${cellWidthPixels}x${cellHeightPixels}px)")
         this.columns = columns
         this.rows = rows
-        terminalSizeKnown.complete(Unit)
+        rememberViewportSize(columns, rows)
         transportOperations.trySend(TransportOperation.SetDimensions(columns, rows, cellWidthPixels, cellHeightPixels))
     }
 
