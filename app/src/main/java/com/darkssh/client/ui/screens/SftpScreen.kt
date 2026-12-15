@@ -1029,10 +1029,14 @@ private fun formatFileSize(size: Long): String {
 }
 
 /** [timestampMillis] is [SftpEntry.modifiedTime], already in milliseconds since the epoch. */
-private fun formatDate(timestampMillis: Long): String {
+internal fun formatDate(
+    timestampMillis: Long,
+    locale: Locale = Locale.getDefault(),
+    timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+): String {
     return try {
         val date = Date(timestampMillis)
-        SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()).format(date)
+        SimpleDateFormat("MMM dd, yyyy", locale).apply { this.timeZone = timeZone }.format(date)
     } catch (_: Exception) {
         ""
     }

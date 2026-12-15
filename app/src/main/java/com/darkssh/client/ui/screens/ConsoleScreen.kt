@@ -93,6 +93,10 @@ fun ConsoleScreen(
     val fontSize by bridge?.fontSize?.collectAsState() ?: remember { mutableStateOf(defaultFontSize) }
     val networkStatusMessage by bridge?.networkStatusMessage?.collectAsState()
         ?: remember { mutableStateOf(null) }
+    // Observed, not read from the bridge field: the session is created just before the first
+    // connect, and the terminal has to appear then so it can size the PTY (bug-029).
+    val terminalSession by bridge?.darkTerminalSessionFlow?.collectAsState()
+        ?: remember { mutableStateOf(null) }
 
     var showMenu by remember { mutableStateOf(false) }
     var promptInput by remember { mutableStateOf("") }
@@ -245,17 +249,17 @@ fun ConsoleScreen(
                 .windowInsetsPadding(WindowInsets.imeAnimationTarget),
         ) {
             val currentBridge = bridge
-            val terminalSession = currentBridge?.darkTerminalSession
+            val currentSession = terminalSession
             val connected = sessionState == SessionState.Connected
             // The terminal is also shown while the first connection is made, so the view is laid
             // out and reports its real size before the transport requests the PTY. Otherwise the
             // PTY was requested with the 80x24 placeholder and the first prompt was drawn for the
             // wrong width (bug-029). It takes no input until the session is connected.
-            if (currentBridge != null && terminalSession != null &&
+            if (currentBridge != null && currentSession != null &&
                 (connected || sessionState == SessionState.Connecting)
             ) {
                 Terminal(
-                    terminalSession = terminalSession,
+                    terminalSession = currentSession,
                     terminalBridge = currentBridge,
                     // ConsoleKeyBar is aligned over this Box, so reserve its exact height in
                     // the AndroidView viewport. Without this padding TerminalView still used
@@ -279,7 +283,7 @@ fun ConsoleScreen(
             }
             when (val state = sessionState) {
                 SessionState.Connected -> {
-                    if (terminalSession == null) {
+                    if (currentSession == null) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                 }

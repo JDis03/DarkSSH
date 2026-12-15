@@ -155,9 +155,17 @@ class TerminalBridge(
     var transport: AbsTransport? = null
         private set
 
-    @Volatile
-    var darkTerminalSession: DarkTerminalSession? = null
-        private set
+    private val _darkTerminalSession = MutableStateFlow<DarkTerminalSession?>(null)
+
+    /**
+     * The terminal session as a flow, so the UI mounts the terminal view as soon as the session
+     * exists, while the transport is still connecting. The view then measures itself and reports
+     * its size before the PTY is requested (bug-029). A plain field gave Compose no signal.
+     */
+    val darkTerminalSessionFlow: StateFlow<DarkTerminalSession?> = _darkTerminalSession.asStateFlow()
+
+    val darkTerminalSession: DarkTerminalSession?
+        get() = _darkTerminalSession.value
 
     val terminalEmulator: TerminalEmulator?
         get() = darkTerminalSession?.emulator
@@ -371,14 +379,15 @@ class TerminalBridge(
         try {
             Timber.d("Creating DarkTerminalSession")
 
-            darkTerminalSession = DarkTerminalSession(5000, this)
-            darkTerminalSession?.setKeyboardListener { data ->
+            val session = DarkTerminalSession(5000, this)
+            session.setKeyboardListener { data ->
                 try {
                     write(data)
                 } catch (e: Exception) {
                     Timber.e(e, "Failed to handle keyboard input")
                 }
             }
+            _darkTerminalSession.value = session
 
             Timber.d("DarkTerminalSession created successfully (emulator will be created by TerminalView)")
         } catch (e: Exception) {
@@ -402,16 +411,22 @@ class TerminalBridge(
         }
     }
 
+    /**
+     * Creates the terminal session and starts the first connection. Called on the main thread
+     * (as [TerminalService.openConnection] does) it runs at once, so [darkTerminalSessionFlow]
+     * already holds the session when the screen first draws this bridge.
+     */
     fun startConnection() {
-        if (_isClosed) return
-        bridgeScope.launch(Dispatchers.Main) {
-            try {
-                createTerminalEmulator()
-                launchTransportAttempt(isReconnect = false, attempt = 0, targetNetworkId = currentNetworkId())
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to create DarkTerminalSession")
-                disconnectCurrentAttempt("Failed to initialize terminal", DisconnectReason.UNKNOWN)
-            }
+        onBridgeThread { createSessionAndConnect("Failed to create DarkTerminalSession") }
+    }
+
+    private fun createSessionAndConnect(failureLog: String) {
+        try {
+            createTerminalEmulator()
+            launchTransportAttempt(isReconnect = false, attempt = 0, targetNetworkId = currentNetworkId())
+        } catch (e: Exception) {
+            Timber.e(e, failureLog)
+            disconnectCurrentAttempt("Failed to initialize terminal", DisconnectReason.UNKNOWN)
         }
     }
 
@@ -431,15 +446,8 @@ class TerminalBridge(
         failedOnNetworkId = null
         runCatching { terminalService.onBridgeReconnecting(this) }
 
-        bridgeScope.launch(Dispatchers.Main) {
-            try {
-                createTerminalEmulator()
-                launchTransportAttempt(isReconnect = false, attempt = 0, targetNetworkId = currentNetworkId())
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to initialize terminal on reconnect")
-                disconnectCurrentAttempt("Failed to initialize terminal", DisconnectReason.UNKNOWN)
-            }
-        }
+        // Already on the bridge thread (reconnect() goes through onBridgeThread).
+        createSessionAndConnect("Failed to initialize terminal on reconnect")
     }
 
     private fun launchTransportAttempt(
@@ -1209,7 +1217,7 @@ class TerminalBridge(
 
         // Clean terminal session
         darkTerminalSession?.finish()
-        darkTerminalSession = null
+        _darkTerminalSession.value = null
 
         // Cancel pending prompts
         cancelPendingPrompt()
