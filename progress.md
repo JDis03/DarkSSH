@@ -1,3 +1,13 @@
+## 2026-12-15 07:41 — ClientSSH
+**Summary**: Revisado estado del proyecto, verificado ./init.sh (208/208 tests), commiteado WIP de bug-029 (b030aff5) y sincronizados progress.md/progress-archive.md para subir contrib/cbssh-sftp a origin y facilitar revisión externa. Detectado posible deadlock/timeout de 2s en bug-029: ConsoleScreen solo monta TerminalView cuando sessionState == Connected (después de awaitTerminalSize).
+**Verified**: ./init.sh BUILD SUCCESSFUL (208 unit tests, 0 fallos, 0 errores); git commit b030aff5; pendiente push a origin/contrib/cbssh-sftp en el paso siguiente.
+**Completed**: none
+---
+## 2026-12-14 18:41 — ClientSSH
+**Summary**: Instalado en el Xiaomi el APK debug con terminal cbssh (-PuseCbsshTerminal=true) sobre 942c1ac9 para que el usuario pruebe manualmente la terminal cbssh con el código del PR #1. Release sigue con Trilead por defecto.
+**Verified**: ./gradlew assembleDebug -PuseCbsshTerminal=true OK; BuildConfig debug USE_CBSSH_TERMINAL = true; adb install -r Success; md5 del APK instalado comparado con el compilado.
+**Completed**: none
+---
 ## 2026-12-14 18:35 — ClientSSH
 **Summary**: Probado en Xiaomi 25069PTEBG el PR #1 fusionado (APK debug Trilead): reconexión automática tras RST sin prompt, cierre de pestaña con conexión muerta sin bloquear la UI, SFTP mover archivo/carpeta (incluido cruce de sistema de archivos), mover a carpeta de solo lectura conserva el origen, descarga con sha256 idéntico y upload rechazado sin matar la sesión. Encontrados 4 fallos previos ajenos al PR (keepalive Trilead ciego, fechas SFTP año 58923, symlinks a carpetas, mensaje SCP) registrados como TODO.
 **Verified**: En dispositivo vía adb (túnel 127.0.0.1:15555), APK md5 verificado igual al compilado de 5052f54e: logs de la app (cache/logs/darkssh_20261214_180541.log), iptables DROP/REJECT tcp-reset por puerto en el servidor, /proc/net/tcp6 del teléfono (FIN_WAIT1 tras cerrar pestaña), sha256sum en servidor y teléfono para move/download/upload, dumpsys dropbox sin ANR/crash, mismo PID 6068 todo el período. ./init.sh BUILD SUCCESSFUL al final. No probado: lecturas cortas SFTP, NEEDS_USER, stall de escritura >512 KB.
@@ -137,14 +147,4 @@
 ## 2026-09-26 00:25 — ClientSSH
 **Summary**: Política de logs: eliminado el log de SSH.write que registraba el primer byte de cada tecla (reconstruía contraseñas tecleadas). FileLoggingTree ahora persiste DEBUG+ sólo en builds debug (VERBOSE queda en logcat) y WARN+ en release. ProGuard elimina android.util.Log v/d/i en release. Test FileLoggingPolicyTest. Detectado que la build release ya fallaba en R8 por EdDSA (preexistente, TODO).
 **Verified**: FileLoggingPolicyTest 2/2; ./init.sh BUILD SUCCESSFUL; git diff --check limpio; minifyReleaseWithR8 falla igual con y sin el cambio (preexistente).
-**Completed**: none
----
-## 2026-09-26 00:16 — ClientSSH
-**Summary**: Fix: con Stay Connected el cliente SSH seguía pidiendo la clave. Causa: keyboard-interactive (usado por OpenSSH/PAM) nunca usaba ni guardaba la clave recordada. Ahora el prompt de contraseña oculto de keyboard-interactive usa la clave guardada una vez por conexión, guarda la tecleada tras autenticar (persistente sólo con Stay Connected) y la borra si es rechazada; excluye prompts de cambio de contraseña. CredentialStore sólo persiste/lee del almacén cifrado con Stay Connected, y SFTP respeta el flag.
-**Verified**: KeyboardInteractivePasswordTest 3/3; ./init.sh BUILD SUCCESSFUL; git diff --check limpio. Pendiente prueba en dispositivo.
-**Completed**: none
----
-## 2026-09-21 17:01 — ClientSSH
-**Summary**: Implementado Ctrl+0 a Ctrl+9 distinguibles para la consola SSH. TerminalView intercepta sólo Ctrl puro sobre fila numérica o keypad antes del fallback ASCII y envía CSI-u ESC[48;5u a ESC[57;5u. Así Ctrl+2 y Ctrl+3 ya no colapsan a NUL/Escape. Añadidas pruebas para los diez dígitos, keypad y modificadores incompatibles.
-**Verified**: Baseline ./init.sh BUILD SUCCESSFUL; ./gradlew testDebugUnitTest --tests com.darkssh.client.terminal.emulator.KeyHandlerControlDigitTest BUILD SUCCESSFUL; ./init.sh final BUILD SUCCESSFUL; git diff --check limpio; feature_list.json válido. Pendiente smoke test en dispositivo con la TUI remota.
 **Completed**: none
