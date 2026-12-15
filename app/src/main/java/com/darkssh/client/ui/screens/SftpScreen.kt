@@ -596,7 +596,7 @@ fun SftpScreen(
                         SftpEntryRow(
                             entry = entry,
                             onClick = {
-                                if (entry.isDirectory || entry.isSymlink) {
+                                if (entry.opensAsDirectory) {
                                     viewModel.navigateTo(entry.path)
                                 } else {
                                     viewModel.requestOpenFile(entry.path, entry.name)
@@ -847,7 +847,7 @@ private fun SftpEntryRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val context = LocalPlatformContext.current
-        val iconPath = if (entry.isDirectory) {
+        val iconPath = if (entry.opensAsDirectory) {
             getFolderIconPath(entry.name)
         } else {
             getFileIconPath(entry.name)
@@ -858,7 +858,7 @@ private fun SftpEntryRow(
                 .data(iconPath)
                 .decoderFactory(SvgDecoder.Factory())
                 .build(),
-            contentDescription = if (entry.isDirectory) "Directory" else "File",
+            contentDescription = if (entry.opensAsDirectory) "Directory" else "File",
             modifier = Modifier.size(24.dp),
         )
 
@@ -897,7 +897,7 @@ private fun SftpEntryRow(
                 expanded = showContext,
                 onDismissRequest = { showContext = false },
             ) {
-                if (!entry.isDirectory) {
+                if (!entry.opensAsDirectory) {
                     DropdownMenuItem(
                         text = { Text("Download") },
                         onClick = {
@@ -1028,9 +1028,10 @@ private fun formatFileSize(size: Long): String {
     }
 }
 
-private fun formatDate(timestamp: Long): String {
+/** [timestampMillis] is [SftpEntry.modifiedTime], already in milliseconds since the epoch. */
+private fun formatDate(timestampMillis: Long): String {
     return try {
-        val date = Date(timestamp * 1000)
+        val date = Date(timestampMillis)
         SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()).format(date)
     } catch (_: Exception) {
         ""

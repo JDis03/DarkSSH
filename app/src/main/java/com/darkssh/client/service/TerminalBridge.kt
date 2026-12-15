@@ -68,10 +68,21 @@ class TerminalBridge(
 
         /**
          * How long a transport waits for the terminal view to report its real size before it
-         * requests the PTY. The view is normally laid out within tens of milliseconds; if it
-         * never is (e.g. a tab opened off screen), the PTY falls back to [columns]x[rows].
+         * requests the PTY. The console now shows the terminal while it connects, so the view
+         * is normally laid out within tens of milliseconds, well before the SSH handshake ends.
+         * A tab opened off screen never lays out; it falls back to [lastViewportSize].
          */
-        internal const val INITIAL_SIZE_WAIT_MS = 2_000L
+        internal const val INITIAL_SIZE_WAIT_MS = 500L
+
+        /** The last size any terminal view reported, with the font size it was measured at. */
+        internal data class ViewportSize(val columns: Int, val rows: Int, val fontSize: Float)
+
+        /**
+         * All tabs share one screen, so a new bridge with the same font size starts from the
+         * last size another view reported instead of the 80x24 placeholder (bug-029).
+         */
+        @Volatile
+        internal var lastViewportSize: ViewportSize? = null
 
         /** True when a disconnect [deltaMs] ago was caused by the network loss reported now. */
         internal fun isCorrelatedNetworkLoss(deltaMs: Long): Boolean = deltaMs in 0L..NETWORK_LOSS_CORRELATION_MS
@@ -151,17 +162,20 @@ class TerminalBridge(
     val terminalEmulator: TerminalEmulator?
         get() = darkTerminalSession?.emulator
 
+    private val initialViewportSize = lastViewportSize?.takeIf { it.fontSize == _fontSize.value }
+
     @Volatile
-    var columns: Int = 80
+    var columns: Int = initialViewportSize?.columns ?: 80
         private set
 
     @Volatile
-    var rows: Int = 24
+    var rows: Int = initialViewportSize?.rows ?: 24
         private set
 
     /**
      * Completed once the terminal view has reported its real size. Until then [columns] and
-     * [rows] hold placeholder defaults (80x24). Requesting the PTY with those made the remote
+     * [rows] hold an estimate: the last size another view reported at this font size, or
+     * 80x24 when there is none. Requesting the PTY with those made the remote
      * shell lay out its first prompt for the wrong width: with a large font only ~58 columns
      * fit, and zsh's PROMPT_SP marker ('%' padded to 80 columns) wrapped and stayed on screen
      * until the next resize (bug-029). Never reset: a reconnect reuses the known size.
@@ -170,7 +184,7 @@ class TerminalBridge(
 
     /**
      * Waits until the terminal view has reported its real size, at most [timeoutMs]. Returns
-     * false on timeout, in which case [columns] and [rows] are still the defaults. Transports
+     * false on timeout, in which case [columns] and [rows] are still the estimate. Transports
      * call this right before requesting the PTY.
      */
     suspend fun awaitTerminalSize(timeoutMs: Long = INITIAL_SIZE_WAIT_MS): Boolean {
@@ -1204,6 +1218,11 @@ class TerminalBridge(
         transitionTo(SessionState.Disconnected(_disconnectMessage.value, reason))
     }
 
+    private fun rememberViewportSize(cols: Int, newRows: Int) {
+        if (cols > 0 && newRows > 0) lastViewportSize = ViewportSize(cols, newRows, _fontSize.value)
+        terminalSizeKnown.complete(Unit)
+    }
+
     fun setDimensions(
         cols: Int,
         newRows: Int,
@@ -1212,7 +1231,7 @@ class TerminalBridge(
     ) {
         columns = cols
         rows = newRows
-        terminalSizeKnown.complete(Unit)
+        rememberViewportSize(cols, newRows)
         transportOperations.trySend(TransportOperation.SetDimensions(cols, newRows, width, height))
         darkTerminalSession?.updateSize(cols, newRows, 0, 0)
     }
@@ -1388,7 +1407,7 @@ class TerminalBridge(
         Timber.d("Terminal size changed for [${host.nickname}|${tabId ?: "no-tab"}]: ${columns}x$rows (${cellWidthPixels}x${cellHeightPixels}px)")
         this.columns = columns
         this.rows = rows
-        terminalSizeKnown.complete(Unit)
+        rememberViewportSize(columns, rows)
         transportOperations.trySend(TransportOperation.SetDimensions(columns, rows, cellWidthPixels, cellHeightPixels))
     }
 

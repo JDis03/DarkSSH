@@ -548,15 +548,12 @@ class SftpClient2(
             DebugLogger.d("SftpClient2", "ls: $path")
             when (val result = client.listdir(path)) {
                 is SftpResult.Success -> {
+                    val listed = result.value.filter { it.filename != "." && it.filename != ".." }
+                    val linkTargetsAreDirs = resolveLinkTargets(client, listed, path)
                     val entries =
-                        result.value
-                            .mapNotNull { entry ->
-                                if (entry.filename == "." || entry.filename == "..") {
-                                    null
-                                } else {
-                                    convertEntry(entry, path)
-                                }
-                            }.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                        listed
+                            .map { entry -> convertEntry(entry, path, linkTargetsAreDirs[entry.filename] == true) }
+                            .sortedWith(compareBy({ !it.opensAsDirectory }, { it.name.lowercase() }))
                     DebugLogger.d("SftpClient2", "ls: ${entries.size} entradas en $path")
                     Result.success(entries)
                 }
@@ -582,29 +579,61 @@ class SftpClient2(
         }
 
     /**
+     * For each symbolic link in a listing, follows it with STAT to learn whether its target is a
+     * directory. READDIR reports the link's own attributes (S_IFLNK), so without this a link to a
+     * folder looked like a plain file. Broken or unreadable links count as files.
+     */
+    private suspend fun resolveLinkTargets(
+        client: SftpClient,
+        entries: List<SftpDirectoryEntry>,
+        parentPath: String,
+    ): Map<String, Boolean> {
+        val links = entries.filter { isSymlinkFromPermissions(it.attrs.permissions) }
+        if (links.isEmpty()) return emptyMap()
+        val semaphore = Semaphore(LINK_STAT_CONCURRENCY)
+        return coroutineScope {
+            links
+                .map { entry ->
+                    async {
+                        semaphore.withPermit {
+                            val target = client.stat(childPath(parentPath, entry.filename))
+                            if (target is SftpResult.IoError && target.cause is CancellationException) {
+                                throw target.cause
+                            }
+                            entry.filename to
+                                (target is SftpResult.Success && isDirectoryFromPermissions(target.value.permissions))
+                        }
+                    }
+                }.awaitAll()
+                .toMap()
+        }
+    }
+
+    /**
      * Convert SftpDirectoryEntry to SftpEntry.
      */
     private fun convertEntry(
         entry: SftpDirectoryEntry,
         parentPath: String,
+        linkToDirectory: Boolean,
     ): SftpEntry {
-        val fullPath =
-            if (parentPath.endsWith("/")) {
-                "$parentPath${entry.filename}"
-            } else {
-                "$parentPath/${entry.filename}"
-            }
         val attrs = entry.attrs
         return SftpEntry(
             name = entry.filename,
-            path = fullPath,
+            path = childPath(parentPath, entry.filename),
             isDirectory = isDirectoryFromPermissions(attrs.permissions),
-            isSymlink = false, // cbssh doesn't expose this in listdir
+            isSymlink = isSymlinkFromPermissions(attrs.permissions),
             size = attrs.size ?: 0L,
             permissions = attrs.permissions?.toString(),
             modifiedTime = (attrs.mtime?.toLong() ?: 0L) * 1000L,
+            isLinkToDirectory = linkToDirectory,
         )
     }
+
+    private fun childPath(
+        parentPath: String,
+        name: String,
+    ): String = if (parentPath.endsWith("/")) "$parentPath$name" else "$parentPath/$name"
 
     /**
      * Download a file to a stream with progress tracking.
@@ -916,6 +945,7 @@ class SftpClient2(
                             name = name,
                             path = path,
                             isDirectory = isDirectoryFromPermissions(attrs.permissions),
+                            // STAT follows links, so this entry always describes the target.
                             isSymlink = false,
                             size = attrs.size ?: 0L,
                             permissions = attrs.permissions?.toString(),
@@ -1428,3 +1458,8 @@ private fun SftpResult<*>.toException(): Exception =
  * S_IFMT (0xF000) mask with S_IFDIR (0x4000).
  */
 private fun isDirectoryFromPermissions(permissions: Int?): Boolean = permissions != null && (permissions and 0xF000) == 0x4000
+
+private fun isSymlinkFromPermissions(permissions: Int?): Boolean = permissions != null && (permissions and 0xF000) == 0xA000
+
+/** How many symbolic links of one listing are followed at the same time. */
+private const val LINK_STAT_CONCURRENCY = 8

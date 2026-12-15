@@ -245,32 +245,41 @@ fun ConsoleScreen(
                 .windowInsetsPadding(WindowInsets.imeAnimationTarget),
         ) {
             val currentBridge = bridge
+            val terminalSession = currentBridge?.darkTerminalSession
+            val connected = sessionState == SessionState.Connected
+            // The terminal is also shown while the first connection is made, so the view is laid
+            // out and reports its real size before the transport requests the PTY. Otherwise the
+            // PTY was requested with the 80x24 placeholder and the first prompt was drawn for the
+            // wrong width (bug-029). It takes no input until the session is connected.
+            if (currentBridge != null && terminalSession != null &&
+                (connected || sessionState == SessionState.Connecting)
+            ) {
+                Terminal(
+                    terminalSession = terminalSession,
+                    terminalBridge = currentBridge,
+                    // ConsoleKeyBar is aligned over this Box, so reserve its exact height in
+                    // the AndroidView viewport. Without this padding TerminalView still used
+                    // the full screen height and its last row/prompt was hidden behind the
+                    // compact key bar when the software keyboard was dismissed.
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = if (!imeVisible) consoleKeyBarHeight else 0.dp),
+                    showSoftKeyboard = showSoftwareKeyboard && connected,
+                    focusTrigger = focusTrigger,
+                    forceShowKeyboardTrigger = forceShowKeyboardTrigger,
+                    fontSize = fontSize,
+                    typeface = terminalTypeface,
+                    isActive = isActive && connected, // Control focus based on tab visibility
+                    onPinchZoom = { direction ->
+                        // direction > 0 = zoom in, < 0 = zoom out
+                        if (direction > 0) currentBridge.increaseFontSize()
+                        else currentBridge.decreaseFontSize()
+                    },
+                )
+            }
             when (val state = sessionState) {
                 SessionState.Connected -> {
-                    if (currentBridge != null && currentBridge.darkTerminalSession != null) {
-                        Terminal(
-                            terminalSession = currentBridge.darkTerminalSession!!,
-                            terminalBridge = currentBridge,
-                            // ConsoleKeyBar is aligned over this Box, so reserve its exact height in
-                            // the AndroidView viewport. Without this padding TerminalView still used
-                            // the full screen height and its last row/prompt was hidden behind the
-                            // compact key bar when the software keyboard was dismissed.
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(bottom = if (!imeVisible) consoleKeyBarHeight else 0.dp),
-                            showSoftKeyboard = showSoftwareKeyboard,
-                            focusTrigger = focusTrigger,
-                            forceShowKeyboardTrigger = forceShowKeyboardTrigger,
-                            fontSize = fontSize,
-                            typeface = terminalTypeface,
-                            isActive = isActive, // Control focus based on tab visibility
-                            onPinchZoom = { direction ->
-                                // direction > 0 = zoom in, < 0 = zoom out
-                                if (direction > 0) currentBridge.increaseFontSize()
-                                else currentBridge.decreaseFontSize()
-                            },
-                        )
-                    } else {
+                    if (terminalSession == null) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                 }
