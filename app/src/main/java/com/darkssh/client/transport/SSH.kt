@@ -390,6 +390,9 @@ class SSH(
         session = sess
         Timber.d("$TAG: Session opened successfully")
 
+        // Ask for the PTY with the real terminal size, not the 80x24 placeholder: the first
+        // prompt is laid out for this width (bug-029).
+        bridge.awaitTerminalSizeBlocking()
         val cols = bridge.columns
         val rows = bridge.rows
         Timber.d("$TAG: Requesting PTY (${cols}x$rows)...")

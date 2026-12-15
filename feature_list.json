@@ -673,6 +673,17 @@
       ],
       "status": "done",
       "evidence": "Sobre e7e0c9f5: testDebugUnitTest 208/208, integrationTest Docker 25/25, assembleRelease OK. Dispositivo Xiaomi 25069PTEBG (APK debug Trilead, md5 verificado, 2026-12-14): (1) Trilead conecta con password guardada; (2) RST por iptables en el puerto de la sesión -> SSH connectionLost IO_ERROR -> auto-reconnect 1/3 en ~1 s sin prompt, EOF tardío del Relay descartado como 'report from a replaced transport'; (3) cerrar pestaña con conexión muerta (DROP) -> closeTab en ~20 ms, UI responde, socket del teléfono en FIN_WAIT1 (cierre en background); (4) SFTP mover archivo con comilla/espacios (rename), mover carpeta a tmpfs (rename falla -> copy-data -> delete, contenido verificado), mover a carpeta de solo lectura falla con 'cp exited with status 1: Permission denied' y el ORIGEN SE CONSERVA (sha256 igual); descarga 5 MB sha256 idéntico; upload a carpeta de solo lectura muestra 'SFTP error PERMISSION_DENIED' y la sesión SFTP sigue usable (ls y upload posterior OK, sha256 igual). 0 ANR/crash en dropbox, mismo proceso durante todas las pruebas. No probado en dispositivo: lecturas cortas (OpenSSH no las produce), NEEDS_USER en auto-reconnect sin credencial guardada, stall real de escritura >512 KB (tcp_wmem)."
+    },
+    {
+      "id": "bug-029",
+      "name": "Basura '%' al abrir una sesión con zoom guardado (PTY pedido con 80x24 antes de conocer el tamaño real)",
+      "description": "Al entrar a una sesión con el tamaño de fuente persistido (feat-028) aparece un símbolo '%' suelto que desaparece al minimizar/volver. El PTY se pedía con bridge.columns/rows por defecto (80x24) porque la conexión terminaba antes de que TerminalView creara el emulador; zsh imprimía su marca PROMPT_SP para 80 columnas en una pantalla de 58 y la marca quedaba visible.",
+      "dependencies": [
+        "feat-028",
+        "pr-001"
+      ],
+      "status": "in-progress",
+      "evidence": "En progreso."
     }
   ]
 }

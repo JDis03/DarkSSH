@@ -67,6 +67,11 @@ public class DarkTerminalSession extends TerminalSession {
         if (mEmulator == null) {
             Timber.d("DarkTerminalSession: Creating emulator %dx%d", columns, rows);
             mEmulator = new TerminalEmulator(this, columns, rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mClient);
+            // The emulator constructor does not report its size (only resize() does). Report it
+            // now so the bridge learns the real size before the PTY is requested (bug-029).
+            if (mClient != null) {
+                mClient.onTerminalSizeChanged(columns, rows, cellWidthPixels, cellHeightPixels);
+            }
             drainPendingOnMain();
         } else {
             mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);

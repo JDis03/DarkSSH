@@ -66,6 +66,13 @@ class TerminalBridge(
          */
         internal const val WAITING_FOR_NETWORK_LOCK_LIMIT_MS = 5 * 60_000L
 
+        /**
+         * How long a transport waits for the terminal view to report its real size before it
+         * requests the PTY. The view is normally laid out within tens of milliseconds; if it
+         * never is (e.g. a tab opened off screen), the PTY falls back to [columns]x[rows].
+         */
+        internal const val INITIAL_SIZE_WAIT_MS = 2_000L
+
         /** True when a disconnect [deltaMs] ago was caused by the network loss reported now. */
         internal fun isCorrelatedNetworkLoss(deltaMs: Long): Boolean = deltaMs in 0L..NETWORK_LOSS_CORRELATION_MS
 
@@ -151,6 +158,33 @@ class TerminalBridge(
     @Volatile
     var rows: Int = 24
         private set
+
+    /**
+     * Completed once the terminal view has reported its real size. Until then [columns] and
+     * [rows] hold placeholder defaults (80x24). Requesting the PTY with those made the remote
+     * shell lay out its first prompt for the wrong width: with a large font only ~58 columns
+     * fit, and zsh's PROMPT_SP marker ('%' padded to 80 columns) wrapped and stayed on screen
+     * until the next resize (bug-029). Never reset: a reconnect reuses the known size.
+     */
+    private val terminalSizeKnown = CompletableDeferred<Unit>()
+
+    /**
+     * Waits until the terminal view has reported its real size, at most [timeoutMs]. Returns
+     * false on timeout, in which case [columns] and [rows] are still the defaults. Transports
+     * call this right before requesting the PTY.
+     */
+    suspend fun awaitTerminalSize(timeoutMs: Long = INITIAL_SIZE_WAIT_MS): Boolean {
+        if (terminalSizeKnown.isCompleted) return true
+        val known = withTimeoutOrNull(timeoutMs) { terminalSizeKnown.await() } != null
+        if (!known) {
+            Timber.w("TerminalBridge: terminal size not reported within ${timeoutMs}ms for ${host.nickname}; using ${columns}x$rows")
+        }
+        return known
+    }
+
+    /** Blocking form of [awaitTerminalSize] for transports that connect on a plain thread. */
+    fun awaitTerminalSizeBlocking(timeoutMs: Long = INITIAL_SIZE_WAIT_MS): Boolean =
+        if (terminalSizeKnown.isCompleted) true else runBlocking { awaitTerminalSize(timeoutMs) }
 
     private val _sessionState = MutableStateFlow<SessionState>(SessionState.Connecting)
     val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
@@ -1178,6 +1212,7 @@ class TerminalBridge(
     ) {
         columns = cols
         rows = newRows
+        terminalSizeKnown.complete(Unit)
         transportOperations.trySend(TransportOperation.SetDimensions(cols, newRows, width, height))
         darkTerminalSession?.updateSize(cols, newRows, 0, 0)
     }
@@ -1353,6 +1388,7 @@ class TerminalBridge(
         Timber.d("Terminal size changed for [${host.nickname}|${tabId ?: "no-tab"}]: ${columns}x$rows (${cellWidthPixels}x${cellHeightPixels}px)")
         this.columns = columns
         this.rows = rows
+        terminalSizeKnown.complete(Unit)
         transportOperations.trySend(TransportOperation.SetDimensions(columns, rows, cellWidthPixels, cellHeightPixels))
     }
 

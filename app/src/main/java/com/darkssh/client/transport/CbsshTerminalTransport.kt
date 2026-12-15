@@ -196,6 +196,10 @@ class CbsshTerminalTransport(
                         session = shell
                     }
                     ensureActive()
+                    // Ask for the PTY with the real terminal size, not the 80x24 placeholder:
+                    // the first prompt is laid out for this width (bug-029).
+                    bridge.awaitTerminalSize()
+                    Timber.d("CbsshTerminalTransport: Requesting PTY (${bridge.columns}x${bridge.rows})")
                     if (!shell.requestPty("xterm-256color", bridge.columns, bridge.rows)) {
                         throw IOException("Server refused terminal PTY")
                     }
