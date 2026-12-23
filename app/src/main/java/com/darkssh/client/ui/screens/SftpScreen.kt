@@ -1,8 +1,7 @@
 package com.darkssh.client.ui.screens
 
 import android.content.ActivityNotFoundException
-import android.content.ClipData
-import android.content.Intent
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -142,6 +141,7 @@ fun SftpScreen(
     var showRenameDialog by remember { mutableStateOf<SftpEntry?>(null) }
     var showMenu by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var pendingInstall by remember { mutableStateOf<File?>(null) }
 
     val pickFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -185,29 +185,45 @@ fun SftpScreen(
         if (isActive) {
             lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 viewModel.openFileEvents.collect { file ->
-                    try {
-                        val uri =
-                            FileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.fileprovider",
-                                file,
-                            )
-                        val openIntent =
-                            Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, SftpOpenFileUtils.mimeTypeForFileName(file.name))
-                                clipData = ClipData.newRawUri(file.name, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                        context.startActivity(Intent.createChooser(openIntent, "Open with"))
-                    } catch (_: ActivityNotFoundException) {
-                        snackbarHostState.showSnackbar("No app can open ${file.name}")
-                    } catch (error: Exception) {
-                        Timber.e(error, "Failed to open downloaded SFTP file")
-                        snackbarHostState.showSnackbar("Could not open ${file.name}")
+                    if (SftpOpenFileUtils.needsInstallConsent(context, file.name)) {
+                        pendingInstall = file
+                    } else {
+                        openDownloadedFile(context, file)?.let { snackbarHostState.showSnackbar(it) }
                     }
                 }
             }
         }
+    }
+
+    pendingInstall?.let { file ->
+        AlertDialog(
+            onDismissRequest = { pendingInstall = null },
+            title = { Text("Allow installs from DarkSSH?") },
+            text = {
+                Text(
+                    "To install ${file.name}, Android will ask you to allow installs from DarkSSH. " +
+                        "Android may close DarkSSH when you allow it, which ends open SSH sessions " +
+                        "and running transfers. You only need to allow it once.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingInstall = null
+                        openDownloadedFile(context, file)?.let { error ->
+                            scope.launch { snackbarHostState.showSnackbar(error) }
+                        }
+                    },
+                ) {
+                    Text("Continue")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingInstall = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -626,6 +642,22 @@ fun SftpScreen(
         }
     }
 }
+
+/** Hands a downloaded file to another app. Returns the message to show if that failed. */
+private fun openDownloadedFile(
+    context: Context,
+    file: File,
+): String? =
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        context.startActivity(SftpOpenFileUtils.openIntent(uri, file.name))
+        null
+    } catch (_: ActivityNotFoundException) {
+        "No app can open ${file.name}"
+    } catch (error: Exception) {
+        Timber.e(error, "Failed to open downloaded SFTP file")
+        "Could not open ${file.name}"
+    }
 
 @Suppress("ktlint:standard:function-naming")
 @Composable

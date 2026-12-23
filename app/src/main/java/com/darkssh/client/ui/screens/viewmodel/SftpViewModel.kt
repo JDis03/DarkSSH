@@ -874,7 +874,7 @@ class SftpViewModel
                             val values =
                                 ContentValues().apply {
                                     put(MediaStore.Downloads.DISPLAY_NAME, target.fileName)
-                                    put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                                    put(MediaStore.Downloads.MIME_TYPE, SftpOpenFileUtils.downloadMimeType(target.fileName))
                                     put(MediaStore.Downloads.IS_PENDING, 1)
                                 }
                             app.contentResolver.insert(collection, values)
