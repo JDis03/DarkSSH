@@ -563,6 +563,16 @@
       "evidence": "Toque corto de archivo llama requestOpenFile: descarga a un directorio UUID único bajo cacheDir/sftp-open/<hostId>, reutiliza progreso/cancelación, elimina parciales en NonCancellable al fallar/cancelar y emite un evento one-shot. La decisión final de cancelación se serializa en Main para impedir abrir tras un cancel tardío. SftpScreen usa un ViewModel separado por host y consume eventos solo con pestaña activa y lifecycle RESUMED; comparte con FileProvider y usa ACTION_VIEW + Intent.createChooser. .md/.markdown usan text/markdown y otros formatos se resuelven por extensión. El menú Download conserva la descarga permanente. La caché exitosa se poda tras 24h y el canal de notificación está protegido para API 24/25. 6 tests cubren nombres seguros, MIME y poda. Verificado: test específico, testDebugUnitTest y ./init.sh BUILD SUCCESSFUL. lintDebug sigue bloqueado por 42 errores preexistentes; ninguno nuevo atribuible a esta feature. Pendiente smoke test del chooser en dispositivo."
     },
     {
+      "id": "bug-030",
+      "name": "Un APK abierto por SFTP no llega al instalador",
+      "description": "Al tocar un APK remoto, DarkSSH lo descargaba y mostraba 'Open with', pero el instalador se cerraba solo: faltaba REQUEST_INSTALL_PACKAGES, obligatorio con targetSdk >= 26.",
+      "dependencies": [
+        "feat-sftp-open-with"
+      ],
+      "status": "in-progress",
+      "evidence": "Permiso añadido al manifest. Un APK va directo al instalador, sin 'Open with'; los demás archivos siguen con el selector. Si Android aún no permite instalar desde DarkSSH, un diálogo avisa antes de que Android puede cerrar la app (y las sesiones SSH) al dar el permiso (StorageManagerService de Android 15 mata el proceso cuando cambia OP_REQUEST_INSTALL_PACKAGES). Download guarda en MediaStore el tipo de la plataforma en vez de application/octet-stream. 13 tests (SftpOpenFileUtilsTest, SftpOpenIntentTest) pasan con JUnit sobre android-all 15 y stubs de Robolectric. Pendiente: ./init.sh, assembleDebug y prueba en dispositivo."
+    },
+    {
       "id": "feat-terminal-ctrl-digits",
       "name": "Atajos Ctrl+0 a Ctrl+9 distinguibles en SSH",
       "description": "Evitar la conversión ASCII heredada donde Ctrl+1 se volvía '1', Ctrl+2 NUL y Ctrl+3 Escape, enviando Ctrl+0 a Ctrl+9 como secuencias CSI-u explícitas al terminal remoto.",

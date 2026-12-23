@@ -43,6 +43,46 @@ class SftpOpenFileUtilsTest {
     }
 
     @Test
+    fun `apk uses the installer MIME type whatever the platform table says`() {
+        assertEquals(
+            "application/vnd.android.package-archive",
+            SftpOpenFileUtils.mimeTypeForFileName("App-Release.APK") { null },
+        )
+        assertTrue(SftpOpenFileUtils.isApk("App-Release.APK"))
+        assertFalse(SftpOpenFileUtils.isApk("app.apk.txt"))
+        assertFalse(SftpOpenFileUtils.isApk("apk"))
+    }
+
+    @Test
+    fun `public download keeps the platform type so MediaStore does not rename the file`() {
+        val platform = mapOf("apk" to "application/vnd.android.package-archive", "sh" to "application/x-sh")
+
+        assertEquals(
+            "application/vnd.android.package-archive",
+            SftpOpenFileUtils.downloadMimeType("app.apk") { platform[it] },
+        )
+        assertEquals("application/x-sh", SftpOpenFileUtils.downloadMimeType("run.sh") { platform[it] })
+        assertEquals("application/octet-stream", SftpOpenFileUtils.downloadMimeType("server.conf") { platform[it] })
+        assertEquals("application/octet-stream", SftpOpenFileUtils.downloadMimeType("README") { platform[it] })
+    }
+
+    @Test
+    fun `manifest asks for the permission the APK installer requires`() {
+        val manifest =
+            javax.xml.parsers.DocumentBuilderFactory
+                .newInstance()
+                .newDocumentBuilder()
+                .parse(java.io.File("src/main/AndroidManifest.xml"))
+        val permissions = manifest.getElementsByTagName("uses-permission")
+        val names =
+            (0 until permissions.length).map { index ->
+                permissions.item(index).attributes.getNamedItem("android:name").nodeValue
+            }
+
+        assertTrue("android.permission.REQUEST_INSTALL_PACKAGES" in names)
+    }
+
+    @Test
     fun `unknown or missing extension uses binary fallback`() {
         assertEquals(
             "application/octet-stream",
