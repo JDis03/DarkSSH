@@ -693,8 +693,8 @@
         "bug-029",
         "refactor-002"
       ],
-      "status": "in-progress",
-      "evidence": "TerminalEmulator.prepareForNewShell() (vía DarkTerminalSession) se llama en TerminalBridge.handleConnected solo en reconexiones, antes de arrancar el Relay. TerminalBridgeReconnectScreenTest usa los bytes reales de zsh 5.9: 3 de 4 tests fallaban antes del arreglo."
+      "status": "done",
+      "evidence": "TerminalEmulator.prepareForNewShell() (vía DarkTerminalSession) se llama en TerminalBridge.handleConnected solo en reconexiones, antes de arrancar el Relay. TerminalBridgeReconnectScreenTest usa los bytes reales de zsh 5.9: 3 de 4 tests fallaban antes del arreglo. Verificado: 220/220 tests unitarios, ./init.sh OK y APK debug cbssh instalado en el Xiaomi 25069PTEBG el 2026-12-24; el usuario confirmó que funciona."
     }
   ]
 }

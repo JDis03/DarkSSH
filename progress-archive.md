@@ -606,3 +606,24 @@
 **Summary**: Fix: con Stay Connected el cliente SSH seguía pidiendo la clave. Causa: keyboard-interactive (usado por OpenSSH/PAM) nunca usaba ni guardaba la clave recordada. Ahora el prompt de contraseña oculto de keyboard-interactive usa la clave guardada una vez por conexión, guarda la tecleada tras autenticar (persistente sólo con Stay Connected) y la borra si es rechazada; excluye prompts de cambio de contraseña. CredentialStore sólo persiste/lee del almacén cifrado con Stay Connected, y SFTP respeta el flag.
 **Verified**: KeyboardInteractivePasswordTest 3/3; ./init.sh BUILD SUCCESSFUL; git diff --check limpio. Pendiente prueba en dispositivo.
 **Completed**: none
+---
+## 2026-09-26 00:25 — ClientSSH
+**Summary**: Política de logs: eliminado el log de SSH.write que registraba el primer byte de cada tecla (reconstruía contraseñas tecleadas). FileLoggingTree ahora persiste DEBUG+ sólo en builds debug (VERBOSE queda en logcat) y WARN+ en release. ProGuard elimina android.util.Log v/d/i en release. Test FileLoggingPolicyTest. Detectado que la build release ya fallaba en R8 por EdDSA (preexistente, TODO).
+**Verified**: FileLoggingPolicyTest 2/2; ./init.sh BUILD SUCCESSFUL; git diff --check limpio; minifyReleaseWithR8 falla igual con y sin el cambio (preexistente).
+**Completed**: none
+---
+## 2026-09-26 00:31 — ClientSSH
+**Summary**: Seguridad: (1) HostKeyPolicy compartido: rechazo de claves no fijadas incluso de otro algoritmo (cierra downgrade MITM que recibía la contraseña guardada), preferencia de algoritmos conocidos en trilead (setServerHostKeyAlgorithms) y cbssh (hostKeyAlgorithms), mensaje claro de clave cambiada, botón 'Forget host key' con confirmación en Edit Host. (2) Backups: allowBackup=false y data_extraction_rules excluyendo DB/prefs/files en cloud y device-transfer.
+**Verified**: HostKeyPolicyTest 3/3; DarkSshHostKeyVerifierTest 5/5 (incluye caso downgrade RSA); ./init.sh BUILD SUCCESSFUL; assembleDebug OK; git diff --check limpio. Pendiente smoke test en dispositivo; build release sigue rota por EdDSA (preexistente).
+**Completed**: none
+---
+## 2026-10-11 05:54 — ClientSSH
+**Summary**: Paso 1 migración: commit 6241bb33 de cambios pendientes; Kotlin 2.4.20/KSP 2.3.12/Hilt 2.60.1; cbssh 0.5.1-SNAPSHOT upstream (sshlib+protocol) publicado a mavenLocal y usado por DarkSSH.
+**Verified**: compileDebugKotlin OK, ./init.sh BUILD SUCCESSFUL, assembleDebug OK; verificado que upstream contiene d23e6e6 (gate KEX). Sin prueba en dispositivo.
+**Completed**: none
+---
+## 2026-10-15 — Terminal cbssh opt-in, trilead estable conservado
+**Summary**: En contrib/cbssh-sftp se añadió CbsshTerminalTransport con PTY xterm-256color, shell, resize, script, keepalive, compresión y AuthHandler/SshSigning. Por corrección explícita del usuario NO sustituye todavía al estable: SSH.kt/trilead se restauró idéntico a HEAD y es el default. TerminalTransportFactory elige el backend antes de conectar, sin fallback automático entre clientes ante errores. USE_CBSSH_TERMINAL=false en builds normales y release; sólo debug permite opt-in con `./gradlew -PuseCbsshTerminal=true assembleDebug`. OsDetector conserva la ruta trilead y añade la ruta cbssh.
+**Compatibility**: Se detectó que la estrategia cbssh selecciona sólo KBI si el servidor anuncia KBI+password; SSH conserva un fallback explícito a authenticatePassword para evitar repetir KBI hasta MaxAuthTries. En tests Robolectric, ConscryptMode.OFF evita mezclar la detección ChaCha20ParameterSpec de SunJCE con cifrado Conscrypt; no se cambian cifrados en producción.
+**Verified**: ./init.sh (146 tests, 0 fallos), ./gradlew integrationTest (18 tests, 0 fallos: 11 de terminal cbssh real OpenSSH y 7 SFTP), selector y assembleDebug con opt-in y default; BuildConfig generado true/false confirmado. APK final generado con default trilead; git diff --check limpio. Docker verifica shell, resize con stty, RSA/SHA2, clave asignada, TOFU y clave cambiada sin pedir contraseña, script, SO, EOF conservando salida, close durante read y durante conexión sin banner.
+**Pending**: NO cambiar el default ni retirar trilead hasta paridad y aceptación. La revisión detectó gaps cbssh0.5.1 en MFA publickey+password/KBI (pierde métodos tras partial success) y DSA (SshSigning no lo soporta aunque la app lo permita). Sin dispositivo adb: validar Ed25519/Conscrypt, KBI/OTP, Stay Connected, reconnect, Ctrl+dígitos y transferencias >1 GiB. El timeout interno de KEX cbssh sigue aplicando aunque el watchdog local excluya diálogos. No se revalidó release (R8 EdDSA previo). Cambios sin commit; versiones y progreso previos conservados.

@@ -1,3 +1,23 @@
+## 2026-12-24 02:35 — ClientSSH
+**Summary**: bug-031 cerrado: el usuario confirmó en su Xiaomi que el símbolo '%' ya no sale al reconectar. feature_list actualizado y commits subidos a contrib/cbssh-sftp.
+**Verified**: APK instalado con md5 idéntico al compilado; confirmación manual del usuario ('si funciono'), sin detallar si probó también el caso de TUI abierta. Tests previos: 220/220 unitarios.
+**Completed**: none
+---
+## 2026-12-24 02:31 — ClientSSH
+**Summary**: bug-031: el '%' al reconectar salía porque la shell nueva heredaba el cursor detrás del prompt viejo. Añadido prepareForNewShell antes de arrancar el Relay en reconexiones; también limpia pantalla alternativa, ratón y secuencias a medias. Commit local, sin push ni instalar en el teléfono.
+**Verified**: TerminalBridgeReconnectScreenTest con bytes reales de zsh: 3/4 fallaban antes, 4/4 pasan después; testDebugUnitTest 220/220; ./init.sh y assembleDebug -PuseCbsshTerminal=true ejecutados. No probado en dispositivo.
+**Completed**: none
+---
+## 2026-12-24 02:24 — ClientSSH
+**Summary**: Revisados PR #3 (cbssh por defecto en todos los builds, 5313c61a) y PR #4 (instalar APK desde SFTP, 17f392a7) contra contrib/cbssh-sftp. Sin bloqueantes de código en ninguno; ambos siguen en borrador, sin fusionar ni comentar en GitHub. Falta prueba en dispositivo: APK release con cbssh (#3) y flujo del instalador en Xiaomi (#4). bug-029 fusionado en PR #2 pero sigue in-progress en feature_list.json.
+**Verified**: En worktrees: #4 testDebugUnitTest 223/223 y assembleRelease OK, REQUEST_INSTALL_PACKAGES en el manifest release; #3 testDebugUnitTest 216/216, assembleRelease OK con USE_CBSSH_TERMINAL=true y CbsshTerminalTransport presente en mapping.txt, Docker SFTP 11/11 y terminal 15/15, assembleDebug -PuseCbsshTerminal=false OK con flag false; #3+#4 combinados 223/223 y assembleRelease OK. Nada probado en dispositivo.
+**Completed**: none
+---
+## 2026-12-15 08:30 — ClientSSH
+**Summary**: Final review and full verification of PR #2 at commit a9d4c45f (ViewportSize moved out of companion object). All unit tests (216/216), debug builds (Trilead + cbssh), and Docker OpenSSH integration tests (26/26) passed cleanly. Posted Verified & LGTM comment on GitHub PR #2 and returned local workspace to contrib/cbssh-sftp.
+**Verified**: On PR #2 (a9d4c45f): ./init.sh (216/216 unit tests passed, 0 failures/errors/skipped), ./gradlew assembleDebug (Trilead OK), ./gradlew -PuseCbsshTerminal=true assembleDebug (cbssh OK), ./gradlew integrationTest (26/26 Docker OpenSSH tests passed: SftpClient2DockerIntegrationTest 11/11 + SshTerminalDockerIntegrationTest 15/15). Posted LGTM at https://github.com/JDis03/DarkSSH/pull/2#issuecomment-7733358385. Returned cleanly to contrib/cbssh-sftp.
+**Completed**: none
+---
 ## 2026-12-15 07:41 — ClientSSH
 **Summary**: Revisado estado del proyecto, verificado ./init.sh (208/208 tests), commiteado WIP de bug-029 (b030aff5) y sincronizados progress.md/progress-archive.md para subir contrib/cbssh-sftp a origin y facilitar revisión externa. Detectado posible deadlock/timeout de 2s en bug-029: ConsoleScreen solo monta TerminalView cuando sessionState == Connected (después de awaitTerminalSize).
 **Verified**: ./init.sh BUILD SUCCESSFUL (208 unit tests, 0 fallos, 0 errores); git commit b030aff5; pendiente push a origin/contrib/cbssh-sftp en el paso siguiente.
@@ -126,25 +146,4 @@
 ## 2026-10-15 06:47 — ClientSSH
 **Summary**: Migración terminal cbssh experimental implementada junto a trilead. Tras corrección del usuario, SSH.kt quedó idéntico a HEAD y sigue por defecto; CbsshTerminalTransport sólo se activa en debug con -PuseCbsshTerminal=true. TerminalTransportFactory no hace fallback entre backends; OsDetector soporta ambas conexiones. Tests para auth/IO/timeouts y 11 casos OpenSSH reales. Pendiente paridad MFA/DSA y Android; NO quitar trilead ni cambiar default sin aceptación. Cambios sin commit.
 **Verified**: ./init.sh: 146 tests, 0 fallos; integrationTest:18/18 (11 cbssh terminal+7 SFTP); selector y assembleDebug probados con opt-in y con default; BuildConfig USE_CBSSH_TERMINAL true/false confirmado, APK final default false/trilead. git diff SSH.kt vacío, git diff --check limpio, feature_list.json válido. Sin dispositivo adb; release no revalidada.
-**Completed**: none
----
-## 2026-10-15 — Terminal cbssh opt-in, trilead estable conservado
-**Summary**: En contrib/cbssh-sftp se añadió CbsshTerminalTransport con PTY xterm-256color, shell, resize, script, keepalive, compresión y AuthHandler/SshSigning. Por corrección explícita del usuario NO sustituye todavía al estable: SSH.kt/trilead se restauró idéntico a HEAD y es el default. TerminalTransportFactory elige el backend antes de conectar, sin fallback automático entre clientes ante errores. USE_CBSSH_TERMINAL=false en builds normales y release; sólo debug permite opt-in con `./gradlew -PuseCbsshTerminal=true assembleDebug`. OsDetector conserva la ruta trilead y añade la ruta cbssh.
-**Compatibility**: Se detectó que la estrategia cbssh selecciona sólo KBI si el servidor anuncia KBI+password; SSH conserva un fallback explícito a authenticatePassword para evitar repetir KBI hasta MaxAuthTries. En tests Robolectric, ConscryptMode.OFF evita mezclar la detección ChaCha20ParameterSpec de SunJCE con cifrado Conscrypt; no se cambian cifrados en producción.
-**Verified**: ./init.sh (146 tests, 0 fallos), ./gradlew integrationTest (18 tests, 0 fallos: 11 de terminal cbssh real OpenSSH y 7 SFTP), selector y assembleDebug con opt-in y default; BuildConfig generado true/false confirmado. APK final generado con default trilead; git diff --check limpio. Docker verifica shell, resize con stty, RSA/SHA2, clave asignada, TOFU y clave cambiada sin pedir contraseña, script, SO, EOF conservando salida, close durante read y durante conexión sin banner.
-**Pending**: NO cambiar el default ni retirar trilead hasta paridad y aceptación. La revisión detectó gaps cbssh0.5.1 en MFA publickey+password/KBI (pierde métodos tras partial success) y DSA (SshSigning no lo soporta aunque la app lo permita). Sin dispositivo adb: validar Ed25519/Conscrypt, KBI/OTP, Stay Connected, reconnect, Ctrl+dígitos y transferencias >1 GiB. El timeout interno de KEX cbssh sigue aplicando aunque el watchdog local excluya diálogos. No se revalidó release (R8 EdDSA previo). Cambios sin commit; versiones y progreso previos conservados.
----
-## 2026-10-11 05:54 — ClientSSH
-**Summary**: Paso 1 migración: commit 6241bb33 de cambios pendientes; Kotlin 2.4.20/KSP 2.3.12/Hilt 2.60.1; cbssh 0.5.1-SNAPSHOT upstream (sshlib+protocol) publicado a mavenLocal y usado por DarkSSH.
-**Verified**: compileDebugKotlin OK, ./init.sh BUILD SUCCESSFUL, assembleDebug OK; verificado que upstream contiene d23e6e6 (gate KEX). Sin prueba en dispositivo.
-**Completed**: none
----
-## 2026-09-26 00:31 — ClientSSH
-**Summary**: Seguridad: (1) HostKeyPolicy compartido: rechazo de claves no fijadas incluso de otro algoritmo (cierra downgrade MITM que recibía la contraseña guardada), preferencia de algoritmos conocidos en trilead (setServerHostKeyAlgorithms) y cbssh (hostKeyAlgorithms), mensaje claro de clave cambiada, botón 'Forget host key' con confirmación en Edit Host. (2) Backups: allowBackup=false y data_extraction_rules excluyendo DB/prefs/files en cloud y device-transfer.
-**Verified**: HostKeyPolicyTest 3/3; DarkSshHostKeyVerifierTest 5/5 (incluye caso downgrade RSA); ./init.sh BUILD SUCCESSFUL; assembleDebug OK; git diff --check limpio. Pendiente smoke test en dispositivo; build release sigue rota por EdDSA (preexistente).
-**Completed**: none
----
-## 2026-09-26 00:25 — ClientSSH
-**Summary**: Política de logs: eliminado el log de SSH.write que registraba el primer byte de cada tecla (reconstruía contraseñas tecleadas). FileLoggingTree ahora persiste DEBUG+ sólo en builds debug (VERBOSE queda en logcat) y WARN+ en release. ProGuard elimina android.util.Log v/d/i en release. Test FileLoggingPolicyTest. Detectado que la build release ya fallaba en R8 por EdDSA (preexistente, TODO).
-**Verified**: FileLoggingPolicyTest 2/2; ./init.sh BUILD SUCCESSFUL; git diff --check limpio; minifyReleaseWithR8 falla igual con y sin el cambio (preexistente).
 **Completed**: none
