@@ -564,6 +564,9 @@ class TerminalBridge(
 
     private fun handleConnected() {
         android.util.Log.d("TerminalBridge", "🟢 onConnected() called, transport=${transport?.javaClass?.simpleName}")
+        // A reconnect keeps the old screen; clean up after the lost shell before the relay
+        // delivers the new shell's first output (bug-031).
+        if (hasConnectedOnce) darkTerminalSession?.prepareForNewShell()
         hasConnectedOnce = true
         autoReconnectAttempt = 0
         failedOnNetworkId = null

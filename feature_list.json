@@ -682,8 +682,19 @@
         "feat-028",
         "pr-001"
       ],
+      "status": "done",
+      "evidence": "Fusionado en PR #2 (421d4ae5): la terminal se monta durante Connecting y mide su tamaño antes de pedir el PTY; tests en TerminalBridgeViewportTest. Log del Xiaomi 2026-12-23 18:50:49: 'Requesting PTY (58x32)', ancho real. El símbolo que seguía saliendo al reconectar tenía otra causa: bug-031."
+    },
+    {
+      "id": "bug-031",
+      "name": "Símbolo '%' al reconectar tras una caída",
+      "description": "Al reconectar se conserva la pantalla, y la shell nueva heredaba el cursor detrás del prompt viejo: zsh lo toma por una línea sin terminar y deja su marca '%'. También heredaba pantalla alternativa, modo ratón y secuencias de escape a medias de una TUI cortada.",
+      "dependencies": [
+        "bug-029",
+        "refactor-002"
+      ],
       "status": "in-progress",
-      "evidence": "En progreso."
+      "evidence": "TerminalEmulator.prepareForNewShell() (vía DarkTerminalSession) se llama en TerminalBridge.handleConnected solo en reconexiones, antes de arrancar el Relay. TerminalBridgeReconnectScreenTest usa los bytes reales de zsh 5.9: 3 de 4 tests fallaban antes del arreglo."
     }
   ]
 }

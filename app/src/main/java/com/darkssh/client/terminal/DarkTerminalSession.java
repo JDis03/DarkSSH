@@ -164,6 +164,24 @@ public class DarkTerminalSession extends TerminalSession {
         }
     }
 
+    /**
+     * Call on the main thread when a reconnect has opened a new shell, before its output arrives.
+     * Shows what the old shell still had queued, then prepares the screen for the new one.
+     */
+    public void prepareForNewShell() {
+        TerminalEmulator emulator = mEmulator;
+        if (!mIsRunning || emulator == null) return;
+        boolean pending;
+        do {
+            drainPendingOnMain();
+            synchronized (mPendingData) {
+                pending = !mPendingData.isEmpty();
+            }
+        } while (pending);
+        emulator.prepareForNewShell();
+        mClient.onTextChanged(DarkTerminalSession.this);
+    }
+
     protected void notifyScreenUpdate() {
         mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT);
     }

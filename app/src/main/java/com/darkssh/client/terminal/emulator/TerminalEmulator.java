@@ -2544,6 +2544,24 @@ public final class TerminalEmulator {
     }
 
 
+    /**
+     * Prepares the screen for a new remote shell after the previous one was lost (bug-031). The text
+     * stays, but nothing the old shell left half done may reach the new one: the alternate screen,
+     * mouse and other modes, colors, or an unfinished escape sequence.
+     * <p>
+     * The cursor goes to the start of a line, as a new shell expects. Otherwise zsh takes the old
+     * prompt for unfinished output and leaves its '%' mark on screen.
+     */
+    public void prepareForNewShell() {
+        // Before reset(), which forgets the main screen's saved cursor.
+        if (isAlternateBufferActive()) doDecSetOrReset(false, 1049);
+        reset();
+        if (mCursorCol != 0) {
+            setCursorCol(0);
+            doLinefeed();
+        }
+    }
+
     /** Reset terminal state so user can interact with it regardless of present state. */
     public void reset() {
         setCursorStyle();
